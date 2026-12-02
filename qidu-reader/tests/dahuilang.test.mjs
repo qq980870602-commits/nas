@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang,isOfficialDahuilangHttps,normalizeServerOrigin} from '../src/dahuilang.mjs';
+import {createDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang,isOfficialDahuilangHttps,normalizeServerOrigin,parseDahuilangSearchQuery,formatDahuilangVip} from '../src/dahuilang.mjs';
 const source={bookSourceName:'🍅大灰狼聚合5.9.30(vip完全版)',bookSourceUrl:'大灰狼融合VIP5.0',jsLib:"var host = ['https://one.example','http://unsafe.example','https://two.example'];globalThis.untrustedExecuted = true;"};
 test('段评正文使用会员会话，社区页面仅携带当前线路 Cookie',async()=>{
   const client=createDahuilangClient({sessionProvider:async()=>({token:'session',deviceId:'device',server:'https://one.example'}),fetcher:async(url,options)=>{
@@ -99,3 +99,30 @@ test('旧书架从原始链接恢复大灰狼详情标识并保留阅读位置',
 });
 
 test('发布页线路编号保留VIP1与VIP3，不伪造VIP6，HTTP会话不跨线路',async()=>{const {dahuilangLineLabel}=await import('../src/dahuilang.mjs');const declared={...source,jsLib:"var host=['https://v5.langge.uk','http://219.154.201.122:5006','https://v2.langge.uk'];"};const servers=dahuilangServers(declared);assert.ok(servers.includes('http://219.154.201.122:5006'));assert.ok(servers.includes('https://v1.langge.uk'));assert.ok(!servers.some(x=>x.includes('v6.')));assert.equal(dahuilangLineLabel('http://219.154.201.122:5006'),'VIP1 · 国内');assert.equal(dahuilangLineLabel('https://v2.langge.uk'),'VIP3');const client=createDahuilangClient({sessionProvider:async()=>({server:'https://v5.langge.uk',token:'test',deviceId:'device'})});await assert.rejects(()=>client.chapterData({...declared,dahuilang:{server:'http://219.154.201.122:5006'}},{dahuilang:{item_id:'1',source:'番茄'}}),/登录/);});
+
+test('大灰狼控制台完整接口：检测登录、健康测速、清除设备、后台交接与快捷搜索语法',async()=>{
+  assert.deepEqual(parseDahuilangSearchQuery('x:十日终焉@番茄'),{title:'十日终焉',tab:'小说',platform:'番茄'});
+  assert.deepEqual(parseDahuilangSearchQuery('t：斗破苍穹@七猫'),{title:'斗破苍穹',tab:'听书',platform:'七猫'});
+  assert.equal(formatDahuilangVip({vip_level:2,vip_end_time:2000000000}),'SVIP (永久)');
+  const client=createDahuilangClient({
+    sessionProvider:async()=>({token:'tok123456789',deviceId:'dev1',server:'https://one.example'}),
+    fetcher:async(url,options)=>{
+      const p=new URL(url).pathname;
+      if(p==='/user_api')return Response.json({id:1,nickname:'测试读者',email:'980870602@qq.com',user_key:'ocaz1234Ym1Q',register_time:1777193715,day_read_count:5,all_read_count:4616,last_read_time:Math.floor(Date.now()/1000),device:'{}',vip_level:2,vip_end_time:2000000000,status:0});
+      if(p==='/health')return Response.json({status:'healthy'});
+      if(p==='/clear')return Response.json({code:0,msg:'设备清除成功'});
+      if(p==='/source_login_handoff')return Response.json({code:0,handoff:'abc_code'});
+      throw Error('unexpected '+p);
+    }
+  });
+  const info=await client.userInfo(source);
+  assert.equal(info.nickname,'测试读者');
+  assert.equal(info.maskedEmail,'980***@qq.com');
+  assert.equal(info.maskedKey,'ocaz***Ym1Q');
+  assert.equal(info.totalRead,4616);
+  assert.equal(info.vipStatus,'SVIP (永久)');
+  const health=await client.checkHealth(source);
+  assert.equal(health.ok,true);
+  assert.equal(await client.clearDevices(source),'设备清除成功');
+  assert.equal(await client.handoffUrl(source),'https://one.example/source_login_handoff?code=abc_code');
+});

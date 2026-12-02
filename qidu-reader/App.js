@@ -485,7 +485,12 @@ function ReaderApp() {
     }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button onPress={() => setBookId(null)}>‹ 书架</Button><Button onPress={()=>{setAnnotationIndex(lastParagraph.current||0);setPanel('段落批注');}}>批注</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button onPress={toggleSpeech}>{speaking ? '停止' : '朗读'}</Button><Button onPress={() => setPanel('排版')}>设置</Button></GlassSurface>}<ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button disabled={busy||book.index<=0} onPress={() => goChapter(book.index-1)}>上一章</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button disabled={busy||book.index>=book.chapters.length-1} onPress={() => goChapter(book.index+1)}>下一章</Button></GlassSurface>}{!toolbarVisible&&<TouchableOpacity accessibilityLabel='打开阅读菜单和设置' onPress={()=>setToolbarVisible(true)} style={{position:'absolute',top:16,right:8,zIndex:30,padding:10,opacity:.6}}><Text style={{color:readerColors.ink,fontSize:18}}>⋯</Text></TouchableOpacity>}{speaking&&settings.speechView==='专注'&&<GlassSurface style={{position:'absolute',bottom:90,left:20,right:20,padding:20}}><Text style={{fontSize:22,color:settings.ink}}>{readerParagraphs(chapter.content,settings).find(p=>p.index===speechParagraph)?.text}</Text><Button onPress={toggleSpeech}>停止朗读</Button></GlassSurface>}{panel==='目录'&&<ChapterDrawer book={book} busy={busy} onClose={()=>setPanel(null)} onSelect={goChapter}/>}<Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
               }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}</AppearanceProvider>;
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
+  const updateDahuilangConfig = (selected, config) => setData(d => ({
+    ...d,
+    sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
+    books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
+  }));
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {
       text: '移除',
@@ -494,9 +499,12 @@ function ReaderApp() {
         ...d,
         books: d.books.filter(x => x.id !== b.id)
       }))
-    }])} importBook={() => run(() => pick('book'))} sourceId={sourceId} setSourceId={setSourceId} keyword={keyword} setKeyword={setKeyword} results={results} setResults={setResults} sourceText={sourceText} setSourceText={setSourceText} sourceUrl={sourceUrl} setSourceUrl={setSourceUrl} importLink={() => run(async () => addSources(await downloadSourceText(sourceUrl)))} importFile={() => run(() => pick('source'))} importText={() => run(async () => addSources(sourceText))} doSearch={() => run(async () => {
+    }])} importBook={() => run(() => pick('book'))} sourceId={sourceId} setSourceId={setSourceId} keyword={keyword} setKeyword={setKeyword} results={results} setResults={setResults} sourceText={sourceText} setSourceText={setSourceText} sourceUrl={sourceUrl} setSourceUrl={setSourceUrl} importLink={() => run(async () => addSources(await downloadSourceText(sourceUrl)))} importFile={() => run(() => pick('source'))} importText={() => run(async () => addSources(sourceText))} doSearch={(kwOverride, sourceOverride) => run(async () => {
+      const targetSource = sourceOverride || source || data.sources[0];
+      const targetKeyword = (kwOverride !== undefined ? kwOverride : keyword).trim();
+      if (!targetSource || !targetKeyword) return;
       setResults([]);
-      const found = await search(source, keyword.trim());
+      const found = await search(targetSource, targetKeyword);
       setResults(found);
       if (!found.length) Alert.alert('没有搜索结果', '请检查关键词或书源规则。');
     })} addOnline={addOnline} deleteSource={x => {
@@ -506,20 +514,7 @@ function ReaderApp() {
       }));
       setSourceId(null);
       setResults([]);
-    }} appearance={settingView} updateSettings={updateSettings} pickAppImage={() => run(() => pick('appImage'))} accountPanel={selected => <DahuilangAccount source={selected} onConfig={config => setData(d => ({
-      ...d,
-      sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {
-        ...s,
-        dahuilang: config
-      } : s),
-      books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {
-        ...b,
-        source: {
-          ...b.source,
-          dahuilang: config
-        }
-      } : b)
-    }))} />} onSpeakRate={rate => updateSettings({
+    }} appearance={settingView} updateSettings={updateSettings} pickAppImage={() => run(() => pick('appImage'))} accountPanel={selected => <DahuilangAccount source={selected} onConfig={config => updateDahuilangConfig(selected, config)} />} onSpeakRate={rate => updateSettings({
       speechRate: rate
     })} cacheStatus={cacheStatus} onPrefetch={prefetchBook} onClearCache={clearCache} onBackup={exportBackup} onRestore={restoreBackup} onBookmark={(b, index) => {
       updateBook(b.id, {

@@ -4,6 +4,16 @@ import {parseDocument} from 'htmlparser2';
 import {textContent} from 'domutils';
 
 export const DAHUILANG_DEFAULT_SOURCE_URL = 'https://sy.langge.uk/api/download/安卓阅读app-大灰狼融合5.0(vip完全版).json';
+export const DAHUILANG_PUBLISH_URL = 'http://svip.langge.uk';
+
+export const DAHUILANG_SEARCH_SOURCES = [
+  '全部', '番茄', '七猫', '书旗', '69书吧', '百度', '得间', '塔读',
+  'QQ', 'QQ阅读', '猫眼', '搜书神器', '得奇', '伪69', '笔下电子书', '小米',
+  '顶点', '幻梦轻小说', '江湖', '知乎', '久久小说', '追书人', '52书库', '腐小说',
+  '完本小说', '福书网', '疾风小说', '小说超人', '腐霸', '阅友小说', '星空小说', '听小说',
+  '夜读小说', '小姐姐', '冷冷文学', '万相书城', '独步小说', '建雄谷', '书斋阁', '全本同人',
+  'vip', 'svip', '超全专题小说'
+];
 
 export function normalizeServerOrigin(input) {
   if (typeof input !== 'string' || !input.trim()) return null;
@@ -42,7 +52,6 @@ export function dahuilangServers(source) {
       return null;
     }
   }).filter(Boolean))];
-  // VIP2 is listed by the publisher but omitted from the source's host array.
   if (servers.some(value => new URL(value).hostname.endsWith('.langge.uk')) && !servers.includes('https://v1.langge.uk')) {
     servers.push('https://v1.langge.uk');
   }
@@ -64,7 +73,63 @@ export function dahuilangConfig(source) {
   const servers = dahuilangServers(source);
   const server = source.dahuilang?.server || servers[0];
   if (!server || !servers.includes(server)) throw new Error('请从这份书源、发布页或已保存的自定义服务器中选择线路');
-  return {server, platform: source.dahuilang?.platform?.trim() || '全部'};
+  const d = source.dahuilang || {};
+  return {
+    server,
+    platform: (d.customSources || d.platform || '全部').trim() || '全部',
+    contentType: d.contentType || '小说',
+    forceSearchAll: !!d.forceSearchAll,
+    enableReviews: d.enableReviews !== false,
+    enableChapterSay: d.enableChapterSay !== false,
+    syncBookshelf: !!d.syncBookshelf,
+    fullIntro: d.fullIntro !== false,
+    showImages: d.showImages !== false,
+    shuqiTone: d.shuqiTone || 'multi_role',
+    fanqieTone: d.fanqieTone || '默认音色',
+    bubbleStyle: d.bubbleStyle || '0',
+    commentColor: d.commentColor || '#A7A7A7',
+    legacyDiscover: !!d.legacyDiscover
+  };
+}
+
+export function formatDahuilangVip(res) {
+  const vipEndTime = Number(res?.vip_end_time || 0);
+  if (!vipEndTime) return '您尚未开通VIP';
+  const d = new Date(vipEndTime * 1000);
+  const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const days = Math.ceil((vipEndTime - nowSec) / 86400);
+  const tier = Number(res?.vip_level) === 1 ? 'VIP' : 'SVIP';
+  if (nowSec > vipEndTime) return `${tier} (已过期)`;
+  if (days <= 7) return `${tier} 剩余${days}天`;
+  if (vipEndTime < 1912946812) return `${tier} (${dateStr})`;
+  return `${tier} (永久)`;
+}
+
+export function parseDahuilangSearchQuery(keyword, defaultPlatform = '全部', defaultTab = '小说') {
+  let title = String(keyword || '');
+  let tab = defaultTab || '小说';
+  let platform = defaultPlatform || '全部';
+
+  const prefix = /^([xtmd])[:：]([\s\S]+)$/i.exec(title.trim());
+  if (prefix) {
+    tab = ({x: '小说', t: '听书', m: '漫画', d: '短剧'})[prefix[1].toLowerCase()] || tab;
+    title = prefix[2].trim();
+  }
+  const atIdx = title.lastIndexOf('@');
+  if (atIdx > 0 && atIdx < title.length - 1) {
+    platform = title.slice(atIdx + 1).trim() || platform;
+    title = title.slice(0, atIdx).trim();
+  }
+  return {title, tab, platform};
+}
+
+function formatTs(sec) {
+  if (!sec) return '暂无记录';
+  const d = new Date(Number(sec) * 1000);
+  if (Number.isNaN(d.getTime())) return '暂无记录';
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 function plainText(content) {
@@ -112,7 +177,7 @@ function discoveryAddress(source, input, page = 1) {
 }
 
 export function createDahuilangClient({fetcher = (...args) => fetch(...args), sessionProvider = async () => null, timeout = 15000} = {}) {
-  async function request(source, path, {method = 'GET', query, body, session, publicRequest = false, allowAnonymous = false, form = false} = {}) {
+  async function request(source, path, {method = 'GET', query, body, session, publicRequest = false, allowAnonymous = false, form = false, rawResult = false} = {}) {
     const {server} = dahuilangConfig(source);
     if (!publicRequest) {
       session = session || await sessionProvider(source);
@@ -145,7 +210,7 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
       let result;
       try { result = JSON.parse(await response.text()); } catch { throw new Error('大灰狼线路返回的不是 JSON，可能需要重新登录或更换线路'); }
       if (!result || typeof result !== 'object') throw new Error('大灰狼响应格式无效');
-      if (result.code !== undefined && Number(result.code) !== 0) throw new Error(String(result.msg || '大灰狼拒绝了本次请求'));
+      if (!rawResult && result.code !== undefined && Number(result.code) !== 0) throw new Error(String(result.msg || '大灰狼拒绝了本次请求'));
       return result;
     } catch (e) {
       if (controller.signal.aborted) throw new Error('大灰狼请求超时，请重试或更换线路后登录');
@@ -156,6 +221,73 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     }
   }
   return {
+    async userInfo(source) {
+      const res = await request(source, '/user_api', {method: 'POST', rawResult: true});
+      if (res.id === undefined) throw new Error(String(res.msg || '未检测到有效登录状态，请先登录'));
+      let devices = 0;
+      try { devices = Object.keys(JSON.parse(res.device)).length; }
+      catch { devices = res.device ? 1 : 0; }
+      const todayKey = formatTs(Math.floor(Date.now() / 1000)).slice(0, 10);
+      const lastReadStr = formatTs(res.last_read_time);
+      const todayRead = lastReadStr.slice(0, 10) === todayKey ? Number(res.day_read_count || 0) : 0;
+      const email = String(res.email || '');
+      const userKey = String(res.user_key || '');
+      return {
+        raw: res,
+        nickname: String(res.nickname || '未设置'),
+        email,
+        maskedEmail: email.replace(/(.{3}).*?@/, '$1***@'),
+        maskedKey: userKey.length > 8 ? `${userKey.slice(0, 4)}***${userKey.slice(-4)}` : userKey,
+        registerTime: formatTs(res.register_time),
+        todayRead,
+        totalRead: Number(res.all_read_count ?? res.read_count ?? res.total_read_count ?? 0),
+        lastReadTime: lastReadStr,
+        onlineDevices: devices,
+        vipStatus: formatDahuilangVip(res),
+        banStatus: Number(res.status ?? 0) === 0 || res.ban === 0 || !res.is_banned ? '正常' : '异常'
+      };
+    },
+    async clearDevices(source) {
+      const res = await request(source, '/clear', {method: 'POST', rawResult: true});
+      if (res.code !== undefined && Number(res.code) !== 0) throw new Error(String(res.msg || '清除设备失败'));
+      return String(res.msg || '设备清除成功');
+    },
+    async handoffUrl(source) {
+      const {server} = dahuilangConfig(source);
+      const session = await sessionProvider(source);
+      if (!session?.token || !session.deviceId || session.server !== server) throw new Error('请先登录当前大灰狼线路');
+      const res = await request(source, '/source_login_handoff', {
+        method: 'POST',
+        publicRequest: true,
+        body: {qttoken: session.token, deviceId: session.deviceId}
+      });
+      if (!res.handoff) throw new Error(String(res.msg || '获取后台免登链接失败'));
+      return `${server}/source_login_handoff?code=${encodeURIComponent(res.handoff)}`;
+    },
+    async checkHealth(source) {
+      const {server} = dahuilangConfig(source);
+      const start = Date.now();
+      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const resp = await fetcher(new URL('/health', server).href, {
+          method: 'GET',
+          headers: {Accept: 'application/json'},
+          credentials: 'omit',
+          signal: controller.signal
+        });
+        const latencyMs = Math.max(1, Date.now() - start);
+        let res = {};
+        try { res = JSON.parse(await resp.text()); } catch {}
+        const healthy = resp.ok && (res.status === 'healthy' || res.code === 0);
+        const grade = !healthy || latencyMs > 5000 ? 'bad' : latencyMs < 1000 ? 'excellent' : latencyMs < 2000 ? 'fair' : 'slow';
+        return {server, ok: healthy, latencyMs, latencySec: (latencyMs / 1000).toFixed(3) + 's', grade};
+      } catch (e) {
+        const latencyMs = Math.max(1, Date.now() - start);
+        return {server, ok: false, latencyMs, latencySec: (latencyMs / 1000).toFixed(3) + 's', grade: 'bad', error: e.message || String(e)};
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     async bookInfo(source, book) {
       let meta = book.dahuilang || book.chapters?.[0]?.dahuilang;
       if (!meta) {
@@ -185,13 +317,23 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     },
     async search(source, keyword, page = 1) {
       const config = dahuilangConfig(source);
-      const result = await request(source, '/search', {allowAnonymous: true, query: {title: keyword, tab: '小说', source: config.platform, page, disabled_sources: '0'}});
+      const parsed = parseDahuilangSearchQuery(keyword, config.platform, '小说');
+      const result = await request(source, '/search', {
+        allowAnonymous: true,
+        query: {
+          title: parsed.title,
+          tab: parsed.tab,
+          source: parsed.platform,
+          page,
+          disabled_sources: config.forceSearchAll ? '1' : '0'
+        }
+      });
       if (!Array.isArray(result.data)) throw new Error('搜索响应缺少书籍列表');
       return mapBooks(result.data);
     },
     async discoveryCategories(source, {platform, channel = '男频'} = {}) {
       platform = platform || dahuilangConfig(source).platform;
-      if (platform === '全部') platform = '番茄';
+      if (platform === '全部' || platform.includes(',')) platform = '番茄';
       if (!['男频', '女频'].includes(channel)) throw new Error('请选择男频或女频');
       const result = await request(source, '/discovestyle', {allowAnonymous: true, query: {source: platform, source_type: channel, tab: '小说'}});
       if (!Array.isArray(result.data)) throw new Error('发现响应缺少分类列表');
@@ -249,13 +391,14 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     async chapterData(source, chapter) {
       const meta = chapter.dahuilang;
       if (!meta?.item_id || !meta.source) throw Error('章节信息不完整，请重新加载书籍');
+      const cfg = dahuilangConfig(source);
       const result = await request(source, '/content', {
         method: 'POST',
-        query: {review: '1'},
-        body: {html: '', item_id: meta.item_id, source: meta.source, tab: '小说', tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '阅读神评表情', god: true}
+        query: cfg.enableReviews ? {review: '1'} : undefined,
+        body: {html: '', item_id: meta.item_id, source: meta.source, tab: '小说', tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '阅读神评表情', god: cfg.enableReviews}
       });
       if (typeof result.content !== 'string' || !result.content.trim()) throw Error(String(result.msg || '正文为空，请检查访问权限'));
-      const parsed = parseReviewContent(result.content, dahuilangConfig(source).server, meta);
+      const parsed = parseReviewContent(result.content, cfg.server, meta);
       if (!parsed.content) throw Error('本章节没有可显示的正文');
       return {...parsed, communityVersion: 2, communityError: null};
     },
@@ -305,10 +448,12 @@ export async function measureDahuilangRoutes(source, {force = false} = {}) {
   return task;
 }
 
+const DIRECT_METHODS = new Set(['login', 'communityPage', 'userInfo', 'clearDevices', 'handoffUrl', 'checkHealth']);
+
 export const dahuilangClient = new Proxy(rawClient, {
   get(target, key) {
     const method = target[key];
-    if (typeof method !== 'function' || key === 'login' || key === 'communityPage') return method;
+    if (typeof method !== 'function' || DIRECT_METHODS.has(key)) return method;
     return async (source, ...args) => {
       if (source.dahuilang?.autoRoute === false) return method(source, ...args);
       const privateRequest = key === 'chapterData' || key === 'chapterText';

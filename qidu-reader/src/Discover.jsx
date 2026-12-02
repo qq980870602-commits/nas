@@ -1,66 +1,435 @@
 import SafeAreaView from './SafeScreen.jsx';
 import {ThemeText as Text} from './Glass.jsx';
-import React,{useEffect,useRef,useState} from 'react';
-import {ActivityIndicator,FlatList,Image,Modal,ScrollView,StyleSheet,View} from 'react-native';
-import {isDahuilang} from './dahuilang.mjs';
+import React, {useEffect, useRef, useState} from 'react';
+import {ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {dahuilangConfig, dahuilangLineLabel, dahuilangServers, isDahuilang, resetDahuilangRouteCache} from './dahuilang.mjs';
 import {isSudugu} from './source-types.mjs';
 import {discoveryClient} from './discovery-client.mjs';
 import {discoveryHomeSections} from './discovery-home.mjs';
-import {GlassInput,GlassMaterial,GlassSurface} from './Glass.jsx';
 import BookDetails from './BookDetails.jsx';
 
-const Chip=({children,selected,onPress,disabled})=><GlassSurface onPress={onPress} disabled={disabled} style={[s.chip,selected&&{borderColor:'#77AFA1',borderWidth:1.5}]}><Text style={{color:selected?'#205E56':'#526D72',fontSize:13}}>{children}</Text></GlassSurface>;
-function Cover({book,large=false}){
-  const [failed,setFailed]=useState(false);
-  return <View style={[s.cover,large&&s.largeCover]}>{book.coverUrl&&!failed?<Image source={{uri:book.coverUrl}} onError={()=>setFailed(true)} style={{width:'100%',height:'100%'}} accessibilityLabel={book.title+'封面'}/>:<><Text style={s.coverOrnament}>⸙</Text><Text numberOfLines={4} style={[s.coverTitle,large&&{fontSize:18}]}>{book.title}</Text><Text style={s.coverFoot}>众 · 阅</Text></>}</View>;
+const RANK_COLORS = ['#E05252', '#E58E26', '#D4A72C'];
+
+function Cover({book}) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <View style={s.cover}>
+      {book.coverUrl && !failed ? (
+        <Image source={{uri: book.coverUrl}} onError={() => setFailed(true)} style={{width: '100%', height: '100%'}} accessibilityLabel={book.title + '封面'} />
+      ) : (
+        <View style={s.coverFallback}>
+          <Text numberOfLines={3} style={s.coverTitle}>{book.title}</Text>
+          <Text style={s.coverFoot}>众·阅</Text>
+        </View>
+      )}
+    </View>
+  );
 }
-function BookTile({book,onPress,featured=false}){return <GlassSurface onPress={onPress} accessibilityLabel={'查看书籍：'+book.title} style={[s.tile,featured&&s.featureTile]}><Cover book={book} large={featured}/><Text numberOfLines={2} style={s.tileTitle}>{book.title}</Text><Text numberOfLines={featured?2:1} style={s.caption}>{featured?book.intro||book.author:book.author||(book.originName||book.dahuilang?.source||'书源')}</Text></GlassSurface>;}
-export default function Discover({sources,onAdd,onSources,busy:appBusy,client=discoveryClient,selectedSourceId}) {
-  const supported=sources.filter(item=>isDahuilang(item)||isSudugu(item)),[sourceId,setSourceId]=useState(selectedSourceId||supported[0]?.bookSourceUrl||'');
-  const source=supported.find(x=>x.bookSourceUrl===sourceId)||supported[0],server=source?.dahuilang?.server||'';
-  const initial=source?.dahuilang?.platform;
-  const [platform,setPlatform]=useState(initial&&initial!=='全部'?initial:'番茄'),[draft,setDraft]=useState(initial&&initial!=='全部'?initial:'番茄'),[channel,setChannel]=useState('男频');
-  const [categories,setCategories]=useState([]),[sections,setSections]=useState([]),[categoryBusy,setCategoryBusy]=useState(false),[categoryError,setCategoryError]=useState(''),[refresh,setRefresh]=useState(0);
-  const [filters,setFilters]=useState(false),[group,setGroup]=useState(''),[entry,setEntry]=useState(null),[detail,setDetail]=useState(null);
-  const [books,setBooks]=useState([]),[page,setPage]=useState(0),[more,setMore]=useState(true),[listBusy,setListBusy]=useState(false),[listError,setListError]=useState('');
-  const epoch=useRef(0),listEpoch=useRef(0),retryPage=useRef(1);
-  const loadSection=async(plan,ticket)=>{
-    setSections(previous=>previous.map(section=>section.entry.url===plan.entry.url?{...section,status:'loading',error:''}:section));
-    try {const found=await client.discover(source,plan.entry,1);if(ticket!==epoch.current)return;setSections(previous=>previous.map(section=>section.entry.url===plan.entry.url?{...section,status:'ready',books:found}:section));}
-    catch(error){if(ticket===epoch.current)setSections(previous=>previous.map(section=>section.entry.url===plan.entry.url?{...section,status:'error',error:error.message}:section));}
+
+function RankBookCard({book, rank, onPress}) {
+  const badgeBg = rank < 3 ? RANK_COLORS[rank] : '#3F4744';
+  return (
+    <Pressable onPress={onPress} accessibilityLabel={'查看书籍：' + book.title} style={({pressed}) => [s.rankCard, pressed && {opacity: 0.85}]}>
+      <View style={[s.rankBadge, {backgroundColor: badgeBg}]}>
+        <Text style={s.rankNum}>{rank + 1}</Text>
+      </View>
+      <Cover book={book} />
+      <View style={{flex: 1, gap: 4}}>
+        <Text numberOfLines={1} style={s.bookTitle}>{book.title}</Text>
+        <Text numberOfLines={1} style={s.bookAuthor}>{book.author || book.originName || book.dahuilang?.source || '未知作者'}</Text>
+        {!!book.intro && <Text numberOfLines={2} style={s.bookIntro}>{book.intro}</Text>}
+      </View>
+    </Pressable>
+  );
+}
+
+export default function Discover({
+  sources,
+  onAdd,
+  onSources,
+  onBack,
+  onOpenSearch,
+  onSwitchServer,
+  busy: appBusy,
+  client = discoveryClient,
+  selectedSourceId
+}) {
+  const supported = sources.filter(item => isDahuilang(item) || isSudugu(item));
+  const [sourceId, setSourceId] = useState(selectedSourceId || supported[0]?.bookSourceUrl || '');
+  useEffect(() => {
+    if (selectedSourceId) setSourceId(selectedSourceId);
+  }, [selectedSourceId]);
+
+  const source = supported.find(x => x.bookSourceUrl === sourceId) || supported[0];
+  const isDhl = isDahuilang(source);
+  const server = isDhl ? (() => { try { return dahuilangConfig(source).server; } catch { return ''; } })() : '';
+  const servers = isDhl ? dahuilangServers(source) : [];
+  const initialPlatform = source?.dahuilang?.platform;
+
+  const [platform, setPlatform] = useState(initialPlatform && initialPlatform !== '全部' && !initialPlatform.includes(',') ? initialPlatform : '番茄');
+  const [draft, setDraft] = useState(platform);
+  const [channel, setChannel] = useState('男频');
+  const [categories, setCategories] = useState([]);
+  const [sections, setSections] = useState([]);
+  const [categoryBusy, setCategoryBusy] = useState(false);
+  const [categoryError, setCategoryError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  const [filters, setFilters] = useState(false);
+  const [serverPicker, setServerPicker] = useState(false);
+  const [group, setGroup] = useState('');
+  const [entry, setEntry] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [books, setBooks] = useState([]);
+  const [page, setPage] = useState(0);
+  const [more, setMore] = useState(true);
+  const [listBusy, setListBusy] = useState(false);
+  const [listError, setListError] = useState('');
+
+  const epoch = useRef(0), listEpoch = useRef(0), retryPage = useRef(1);
+
+  const loadSection = async (plan, ticket) => {
+    setSections(prev => prev.map(sec => sec.entry.url === plan.entry.url ? {...sec, status: 'loading', error: ''} : sec));
+    try {
+      const found = await client.discover(source, plan.entry, 1);
+      if (ticket !== epoch.current) return;
+      setSections(prev => prev.map(sec => sec.entry.url === plan.entry.url ? {...sec, status: 'ready', books: found} : sec));
+    } catch (error) {
+      if (ticket === epoch.current) {
+        setSections(prev => prev.map(sec => sec.entry.url === plan.entry.url ? {...sec, status: 'error', error: error.message} : sec));
+      }
+    }
   };
-  useEffect(()=>{
-    const ticket=++epoch.current;++listEpoch.current;setCategories([]);setSections([]);setEntry(null);setDetail(null);setCategoryError('');
-    if(!source){setCategoryBusy(false);return;}
+
+  useEffect(() => {
+    const ticket = ++epoch.current;
+    ++listEpoch.current;
+    setCategories([]);
+    setSections([]);
+    setEntry(null);
+    setDetail(null);
+    setCategoryError('');
+    if (!source) { setCategoryBusy(false); return; }
     setCategoryBusy(true);
-    client.discoveryCategories(source,{platform,channel}).then(items=>{
-      if(ticket!==epoch.current)return;
-      setCategories(items);setGroup(items[0]?.group||'');
-      const plans=discoveryHomeSections(items);setSections(plans.map(plan=>({...plan,status:'loading',books:[],error:''})));
-      if(!plans.length)setCategoryError('这个平台暂时没有可用推荐，可切换平台或频道。');
-      plans.forEach(plan=>loadSection(plan,ticket));
-    }).catch(error=>{if(ticket===epoch.current)setCategoryError(error.message);}).finally(()=>{if(ticket===epoch.current)setCategoryBusy(false);});
-    return()=>{epoch.current++;listEpoch.current++;};
-  },[source?.bookSourceUrl,server,platform,channel,refresh]);
-  const loadBooks=async(targetPage)=>{
-    if(!source||!entry)return;const ticket=++listEpoch.current;retryPage.current=targetPage;setListBusy(true);setListError('');
-    try {const found=await client.discover(source,entry,targetPage);if(ticket!==listEpoch.current)return;const merged=[...new Map((targetPage===1?found:[...books,...found]).map(book=>[book.url,book])).values()];setBooks(merged);setPage(targetPage);setMore(found.length>0&&(targetPage===1||merged.length>books.length));}
-    catch(error){if(ticket===listEpoch.current)setListError(error.message);}
-    finally{if(ticket===listEpoch.current)setListBusy(false);}
+    client.discoveryCategories(source, {platform, channel}).then(items => {
+      if (ticket !== epoch.current) return;
+      setCategories(items);
+      setGroup(items[0]?.group || '');
+      const plans = discoveryHomeSections(items);
+      setSections(plans.map(plan => ({...plan, status: 'loading', books: [], error: ''})));
+      if (!plans.length) setCategoryError('这个平台暂时没有可用推荐，可切换平台或频道。');
+      plans.forEach(plan => loadSection(plan, ticket));
+    }).catch(error => {
+      if (ticket === epoch.current) setCategoryError(error.message);
+    }).finally(() => {
+      if (ticket === epoch.current) setCategoryBusy(false);
+    });
+    return () => { epoch.current++; listEpoch.current++; };
+  }, [source?.bookSourceUrl, server, platform, channel, refresh]);
+
+  const loadBooks = async targetPage => {
+    if (!source || !entry) return;
+    const ticket = ++listEpoch.current;
+    retryPage.current = targetPage;
+    setListBusy(true);
+    setListError('');
+    try {
+      const found = await client.discover(source, entry, targetPage);
+      if (ticket !== listEpoch.current) return;
+      const merged = [...new Map((targetPage === 1 ? found : [...books, ...found]).map(book => [book.url, book])).values()];
+      setBooks(merged);
+      setPage(targetPage);
+      setMore(found.length > 0 && (targetPage === 1 || merged.length > books.length));
+    } catch (error) {
+      if (ticket === listEpoch.current) setListError(error.message);
+    } finally {
+      if (ticket === listEpoch.current) setListBusy(false);
+    }
   };
-  useEffect(()=>{setBooks([]);setPage(0);setMore(true);setListError('');setListBusy(false);if(entry)loadBooks(1);return()=>{listEpoch.current++;};},[entry?.url,source?.bookSourceUrl,server]);
-  if(!source)return <GlassSurface contentCard style={s.card}><Text style={s.heading}>打开你的推荐书房</Text><Text style={s.text}>导入大灰狼或速读谷后，推荐书籍会直接展示在这里。</Text><Chip onPress={onSources}>添加书源</Chip></GlassSurface>;
-  const featured=sections.find(section=>section.title==='推荐榜'&&section.books.length)||sections.find(section=>section.books.length);
-  const groups=[...new Set(categories.map(item=>item.group))];
-  const openEntry=item=>{setFilters(false);setEntry(item);};
-  const closeModal=()=>{if(detail)setDetail(null);else if(entry)setEntry(null);else setFilters(false);};
-  return <><View style={s.topline}><Text numberOfLines={1} style={s.sourceName}>{isSudugu(source)?'速读谷':'大灰狼聚合'}</Text><Chip onPress={()=>setRefresh(value=>value+1)} disabled={categoryBusy}>↻</Chip></View><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.controls}><Chip onPress={()=>onSources(source)}>{isSudugu(source)?'搜索与管理 ›':'线路与账号 ›'}</Chip>{!isSudugu(source)&&<Chip onPress={()=>setFilters(true)}>{platform} · {channel} ⌄</Chip>}<Chip onPress={()=>setFilters(true)}>分类 ⌄</Chip></ScrollView>
-  {!!categoryError&&<GlassSurface contentCard style={s.card}><Text style={s.error}>{categoryError}</Text><Chip onPress={()=>setRefresh(value=>value+1)}>点击重试</Chip><Chip onPress={onSources}>书源账号与线路</Chip></GlassSurface>}
-  {categoryBusy&&<View style={s.wait}><ActivityIndicator color="#35766B"/><Text style={s.text}>正在打开推荐书房…</Text></View>}
-  {!!featured&&<><View style={s.sectionHeader}><Text style={s.heading}>精选推荐</Text><Chip onPress={()=>openEntry(featured.entry)}>查看全部 ›</Chip></View><View style={s.featureRow}>{featured.books.slice(0,2).map(book=><BookTile key={book.url} book={book} featured onPress={()=>setDetail(book)}/>)}</View></>}
-  {sections.map(section=><View key={section.entry.url} style={s.section}><View style={s.sectionHeader}><Text style={s.heading}>{section.title}</Text><Chip onPress={()=>openEntry(section.entry)}>查看全部 ›</Chip></View>{section.status==='loading'?<GlassSurface style={s.sectionState}><ActivityIndicator color="#35766B"/><Text style={s.caption}>正在加载…</Text></GlassSurface>:section.status==='error'?<GlassSurface onPress={()=>loadSection(section,epoch.current)} style={s.sectionState} accessibilityLabel={section.title+'加载失败，点击重试'}><Text style={s.error}>↻ 加载失败，点击重试</Text><Text numberOfLines={2} style={s.caption}>{section.error}</Text></GlassSurface>:!section.books.length?<GlassSurface style={s.sectionState}><Text style={s.caption}>这个榜单暂时没有书籍</Text></GlassSurface>:<FlatList horizontal showsHorizontalScrollIndicator={false} data={section.books.slice(0,8)} keyExtractor={book=>book.url} initialNumToRender={4} contentContainerStyle={s.shelf} renderItem={({item})=><BookTile book={item} onPress={()=>setDetail(item)}/>}/>}</View>)}
-  <Modal visible={filters||!!entry||!!detail} transparent presentationStyle="overFullScreen" animationType="slide" onRequestClose={closeModal}><SafeAreaView style={{flex:1,backgroundColor:'#E3EFEDDD'}}><GlassMaterial radius={0} prominent/><View style={s.modalHeader}><Text numberOfLines={1} style={[s.heading,{flex:1}]}>{detail?'作品详情':entry?entry.title:'分类与筛选'}</Text><Chip onPress={closeModal}>{detail&&entry?'返回榜单':'完成'}</Chip></View><ScrollView contentContainerStyle={{padding:22,paddingBottom:60}}>
-  {detail?<BookDetails loadInfo={client.bookInfo} loadCatalog={client.catalog} book={detail} source={source} busy={appBusy} onRead={(info,index,chapters)=>{setDetail(null);setEntry(null);setFilters(false);onAdd(info,source,true,index,chapters);}} onAdd={info=>{setDetail(null);setEntry(null);setFilters(false);onAdd(info,source,false);}}/>:entry?<>{listBusy&&<View style={s.wait}><ActivityIndicator color="#35766B"/><Text style={s.text}>正在加载…</Text></View>}{!!listError&&<GlassSurface contentCard style={s.card}><Text style={s.error}>{listError}</Text><Chip disabled={listBusy} onPress={()=>loadBooks(retryPage.current)}>重试</Chip></GlassSurface>}{books.map(book=><GlassSurface key={book.url} onPress={()=>setDetail(book)} style={s.listBook}><Cover book={book}/><View style={{flex:1,gap:8}}><Text style={s.bookTitle}>{book.title}</Text><Text style={s.caption}>{book.author} · {(book.originName||book.dahuilang?.source||'书源')}</Text><Text numberOfLines={3} style={s.text}>{book.intro}</Text></View></GlassSurface>)}{!listBusy&&!listError&&!books.length&&<Text style={s.text}>这个榜单暂时没有书籍。</Text>}{!!books.length&&<Chip disabled={listBusy||!more} onPress={()=>loadBooks(page+1)}>{more?'加载更多':'已显示全部'}</Chip>}</>:<><Text style={s.text}>筛选后自动更新首页推荐。</Text><View style={s.row}>{supported.map(item=><Chip key={item.bookSourceUrl} selected={source.bookSourceUrl===item.bookSourceUrl} onPress={()=>setSourceId(item.bookSourceUrl)}>{item.bookSourceName}</Chip>)}</View>{!isSudugu(source)&&<><View style={s.row}>{['番茄','七猫','书旗','QQ阅读'].map(value=><Chip key={value} selected={platform===value} onPress={()=>{setPlatform(value);setDraft(value);}}>{value}</Chip>)}</View><GlassInput style={s.input} value={draft} onChangeText={setDraft} placeholder="其他平台名称"/><Chip onPress={()=>setPlatform(draft.trim()==='全部'?'番茄':draft.trim()||'番茄')}>切换平台</Chip><View style={s.row}>{['男频','女频'].map(value=><Chip key={value} selected={channel===value} onPress={()=>setChannel(value)}>{value}</Chip>)}</View></>}<View style={s.row}>{groups.map(value=><Chip key={value} selected={group===value} onPress={()=>setGroup(value)}>{value}</Chip>)}</View><View style={s.row}>{categories.filter(item=>item.group===group).map(item=><Chip key={item.url} onPress={()=>openEntry(item)}>{item.title}</Chip>)}</View></>}
-  </ScrollView></SafeAreaView></Modal></>;
+
+  useEffect(() => {
+    setBooks([]); setPage(0); setMore(true); setListError(''); setListBusy(false);
+    if (entry) loadBooks(1);
+    return () => { listEpoch.current++; };
+  }, [entry?.url, source?.bookSourceUrl, server]);
+
+  if (!source) {
+    return (
+      <View style={s.darkCard}>
+        <Text style={s.heading}>发现推荐书房</Text>
+        <Text style={s.muted}>导入大灰狼或速读谷书源后，推荐榜单和线路控制台会直接展示在这里。</Text>
+        <Pressable onPress={() => onSources && onSources()} style={s.greenBtn}>
+          <Text style={s.greenBtnText}>＋ 前往导入书源</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const groups = [...new Set(categories.map(item => item.group))];
+  const openEntry = item => { setFilters(false); setEntry(item); };
+  const closeModal = () => { if (detail) setDetail(null); else if (entry) setEntry(null); else setFilters(false); };
+
+  return (
+    <View style={{gap: 12}}>
+      <View style={s.navRow}>
+        {onBack && (
+          <Pressable onPress={onBack} style={s.navIconBtn} accessibilityLabel="返回书源">
+            <Text style={s.navIconText}>‹</Text>
+          </Pressable>
+        )}
+        <Pressable onPress={() => onSources && onSources(source)} style={s.navIconBtn} accessibilityLabel="大灰狼登录与书源设置">
+          <Text style={s.navIconText}>⚙</Text>
+        </Pressable>
+        <Text numberOfLines={1} style={s.navTitle}>{source.bookSourceName}</Text>
+        {onOpenSearch && (
+          <Pressable onPress={() => onOpenSearch(source)} style={s.navIconBtn} accessibilityLabel="搜索书籍">
+            <Text style={s.navIconText}>⌕</Text>
+          </Pressable>
+        )}
+        <Pressable onPress={() => setFilters(true)} style={s.catBtn}>
+          <Text style={s.catBtnText}>分类 ⌄</Text>
+        </Pressable>
+      </View>
+
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.quickBar}>
+        {isDhl && (
+          <Pressable onPress={() => setServerPicker(true)} style={s.quickPill}>
+            <Text numberOfLines={1} style={s.quickPillText}>线路 {dahuilangLineLabel(server)} ({server}) ⌄</Text>
+          </Pressable>
+        )}
+        {isDhl && (
+          <Pressable onPress={() => setFilters(true)} style={s.quickPill}>
+            <Text style={s.quickPillText}>来源 {platform} ⌄</Text>
+          </Pressable>
+        )}
+        {isDhl && (
+          <Pressable onPress={() => setChannel(c => c === '男频' ? '女频' : '男频')} style={s.quickPill}>
+            <Text style={s.quickPillText}>频道 {channel} ⌄</Text>
+          </Pressable>
+        )}
+        <Pressable onPress={() => setRefresh(v => v + 1)} disabled={categoryBusy} style={s.quickPill}>
+          <Text style={s.quickPillText}>↻ 刷新</Text>
+        </Pressable>
+      </ScrollView>
+
+      {!!categoryError && (
+        <View style={s.darkCard}>
+          <Text style={{color: '#FBBF24', fontSize: 13, lineHeight: 20}}>{categoryError}</Text>
+          <View style={s.row}>
+            <Pressable onPress={() => setRefresh(v => v + 1)} style={s.greenBtn}><Text style={s.greenBtnText}>点击重试</Text></Pressable>
+            <Pressable onPress={() => onSources && onSources(source)} style={s.ghostBtn}><Text style={s.ghostBtnText}>打开登录与设置</Text></Pressable>
+          </View>
+        </View>
+      )}
+
+      {categoryBusy && (
+        <View style={s.wait}>
+          <ActivityIndicator color="#22B07D" />
+          <Text style={s.mutedDark}>正在加载推荐榜单…</Text>
+        </View>
+      )}
+
+      {sections.map(section => (
+        <View key={section.entry.url} style={{gap: 10, marginBottom: 8}}>
+          <View style={s.sectionHeader}>
+            <Text style={s.sectionTitle}>{section.title}</Text>
+            <Pressable onPress={() => openEntry(section.entry)}>
+              <Text style={s.sectionMore}>查看全部 ›</Text>
+            </Pressable>
+          </View>
+          {section.status === 'loading' ? (
+            <View style={s.stateCard}>
+              <ActivityIndicator color="#34D399" />
+              <Text style={s.muted}>正在加载…</Text>
+            </View>
+          ) : section.status === 'error' ? (
+            <Pressable onPress={() => loadSection(section, epoch.current)} style={s.stateCard}>
+              <Text style={{color: '#FBBF24', fontSize: 13}}>↻ 加载失败，点击重试</Text>
+              <Text numberOfLines={2} style={s.muted}>{section.error}</Text>
+            </Pressable>
+          ) : !section.books.length ? (
+            <View style={s.stateCard}><Text style={s.muted}>这个榜单暂时没有书籍</Text></View>
+          ) : (
+            <View style={{gap: 10}}>
+              {section.books.slice(0, 5).map((book, idx) => (
+                <RankBookCard key={book.url} book={book} rank={idx} onPress={() => setDetail(book)} />
+              ))}
+            </View>
+          )}
+        </View>
+      ))}
+
+      <Modal visible={serverPicker} transparent animationType="fade" onRequestClose={() => setServerPicker(false)}>
+        <Pressable style={s.modalMask} onPress={() => setServerPicker(false)}>
+          <Pressable style={s.pickerSheet} onPress={() => {}}>
+            <Text style={s.heading}>切换大灰狼服务器线路</Text>
+            <ScrollView style={{maxHeight: 340}} contentContainerStyle={{gap: 8}}>
+              {servers.map(sv => {
+                const active = sv === server;
+                return (
+                  <Pressable
+                    key={sv}
+                    onPress={() => {
+                      resetDahuilangRouteCache(source.bookSourceUrl);
+                      if (onSwitchServer) onSwitchServer(source, sv);
+                      setServerPicker(false);
+                    }}
+                    style={[s.serverRow, active && s.serverRowActive]}
+                  >
+                    <Text style={[s.serverLabel, active && {color: '#34D399'}]}>{dahuilangLineLabel(sv)}</Text>
+                    <Text numberOfLines={1} style={s.serverUrl}>{sv}</Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            <View style={s.row}>
+              <Pressable onPress={() => { setServerPicker(false); onSources && onSources(source); }} style={s.greenBtn}>
+                <Text style={s.greenBtnText}>⚙ 完整登录与设置</Text>
+              </Pressable>
+              <Pressable onPress={() => setServerPicker(false)} style={s.ghostBtn}>
+                <Text style={s.ghostBtnText}>取消</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <Modal visible={filters || !!entry || !!detail} animationType="slide" onRequestClose={closeModal}>
+        <SafeAreaView style={{flex: 1, backgroundColor: '#131716'}}>
+          <View style={s.modalHeader}>
+            <Text numberOfLines={1} style={[s.heading, {flex: 1}]}>{detail ? '作品详情' : entry ? entry.title : '分类与筛选'}</Text>
+            <Pressable onPress={closeModal} style={s.ghostBtn}>
+              <Text style={s.ghostBtnText}>{detail && entry ? '返回榜单' : '完成'}</Text>
+            </Pressable>
+          </View>
+          <ScrollView contentContainerStyle={{padding: 16, paddingBottom: 60, gap: 12}}>
+            {detail ? (
+              <BookDetails
+                loadInfo={client.bookInfo}
+                loadCatalog={client.catalog}
+                book={detail}
+                source={source}
+                busy={appBusy}
+                onRead={(info, index, chapters) => { setDetail(null); setEntry(null); setFilters(false); onAdd(info, source, true, index, chapters); }}
+                onAdd={info => { setDetail(null); setEntry(null); setFilters(false); onAdd(info, source, false); }}
+              />
+            ) : entry ? (
+              <>
+                {listBusy && <View style={s.wait}><ActivityIndicator color="#34D399" /><Text style={s.muted}>正在加载…</Text></View>}
+                {!!listError && (
+                  <View style={s.darkCard}>
+                    <Text style={{color: '#FBBF24'}}>{listError}</Text>
+                    <Pressable disabled={listBusy} onPress={() => loadBooks(retryPage.current)} style={s.greenBtn}><Text style={s.greenBtnText}>重试</Text></Pressable>
+                  </View>
+                )}
+                {books.map((book, idx) => <RankBookCard key={book.url} book={book} rank={idx} onPress={() => setDetail(book)} />)}
+                {!listBusy && !listError && !books.length && <Text style={s.muted}>这个榜单暂时没有书籍。</Text>}
+                {!!books.length && (
+                  <Pressable disabled={listBusy || !more} onPress={() => loadBooks(page + 1)} style={[s.greenBtn, (!more || listBusy) && {opacity: 0.45}]}>
+                    <Text style={s.greenBtnText}>{more ? '加载更多' : '已显示全部'}</Text>
+                  </Pressable>
+                )}
+              </>
+            ) : (
+              <View style={{gap: 14}}>
+                <Text style={s.muted}>切换书源、平台、频道或具体分类榜单：</Text>
+                <View style={s.row}>
+                  {supported.map(item => (
+                    <Pressable key={item.bookSourceUrl} onPress={() => setSourceId(item.bookSourceUrl)} style={[s.chip, source.bookSourceUrl === item.bookSourceUrl && s.chipActive]}>
+                      <Text style={[s.chipText, source.bookSourceUrl === item.bookSourceUrl && {color: '#fff'}]}>{item.bookSourceName}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                {isDhl && (
+                  <>
+                    <View style={s.row}>
+                      {['番茄', '七猫', '书旗', 'QQ阅读', '起点', '得间'].map(value => (
+                        <Pressable key={value} onPress={() => { setPlatform(value); setDraft(value); }} style={[s.chip, platform === value && s.chipActive]}>
+                          <Text style={[s.chipText, platform === value && {color: '#fff'}]}>{value}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                    <View style={s.row}>
+                      <TextInput value={draft} onChangeText={setDraft} placeholder="其他平台名称" placeholderTextColor="#7A8983" style={s.filterInput} />
+                      <Pressable onPress={() => setPlatform(draft.trim() === '全部' ? '番茄' : draft.trim() || '番茄')} style={s.greenBtn}>
+                        <Text style={s.greenBtnText}>切换</Text>
+                      </Pressable>
+                    </View>
+                    <View style={s.row}>
+                      {['男频', '女频'].map(value => (
+                        <Pressable key={value} onPress={() => setChannel(value)} style={[s.chip, channel === value && s.chipActive]}>
+                          <Text style={[s.chipText, channel === value && {color: '#fff'}]}>{value}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </>
+                )}
+                <View style={s.row}>
+                  {groups.map(value => (
+                    <Pressable key={value} onPress={() => setGroup(value)} style={[s.chip, group === value && s.chipActive]}>
+                      <Text style={[s.chipText, group === value && {color: '#fff'}]}>{value}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <View style={s.row}>
+                  {categories.filter(item => item.group === group).map(item => (
+                    <Pressable key={item.url} onPress={() => openEntry(item)} style={s.chip}>
+                      <Text style={s.chipText}>{item.title}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
+    </View>
+  );
 }
-const s=StyleSheet.create({topline:{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:12,marginBottom:12},sourceName:{flex:1,fontSize:17,color:'#345F5D',fontWeight:'500'},controls:{gap:8,paddingBottom:18},row:{flexDirection:'row',flexWrap:'wrap',gap:8,marginVertical:14},card:{padding:20,borderRadius:26,marginBottom:18,gap:12},heading:{fontSize:21,fontWeight:'600',color:'#25434A'},text:{fontSize:13,lineHeight:23,color:'#567177'},caption:{fontSize:12,lineHeight:20,color:'#617A7E'},error:{fontSize:13,lineHeight:22,color:'#8B6247'},chip:{paddingHorizontal:13,paddingVertical:10,borderRadius:22,alignSelf:'flex-start',shadowOpacity:.025},input:{padding:14,borderRadius:20,fontSize:14,marginVertical:12},sectionHeader:{flexDirection:'row',justifyContent:'space-between',alignItems:'center',gap:12,marginBottom:14},featureRow:{flexDirection:'row',gap:12,marginBottom:28},tile:{width:126,borderRadius:24,padding:13,alignItems:'center',gap:10},featureTile:{flex:1,width:undefined,padding:15,minHeight:242},tileTitle:{fontSize:14,lineHeight:21,fontWeight:'500',color:'#29494E',alignSelf:'stretch'},cover:{width:78,height:108,borderRadius:7,overflow:'hidden',backgroundColor:'#D9E8D8',borderWidth:3,borderColor:'#FFFFFFCF',justifyContent:'center',alignItems:'center'},largeCover:{width:106,height:145},coverTitle:{fontSize:14,lineHeight:22,color:'#41685D',padding:8},coverOrnament:{position:'absolute',right:-8,bottom:0,fontSize:105,color:'#FAFFF4A0'},coverFoot:{position:'absolute',bottom:5,fontSize:8,color:'#5A7C65'},shelf:{gap:12,paddingBottom:14,paddingRight:12},section:{marginBottom:25},sectionState:{minHeight:125,alignItems:'center',justifyContent:'center',padding:20,gap:10,borderRadius:24},wait:{padding:22,alignItems:'center',gap:10},modalHeader:{padding:20,flexDirection:'row',alignItems:'center',gap:12},detailCover:{alignItems:'center',gap:16,marginBottom:25},listBook:{padding:18,borderRadius:25,marginBottom:14,flexDirection:'row',gap:16},bookTitle:{fontSize:17,color:'#25434A',fontWeight:'600'}});
+
+const s = StyleSheet.create({
+  navRow: {flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(26,30,28,0.88)', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 24, borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)'},
+  navIconBtn: {width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center'},
+  navIconText: {color: '#FFFFFF', fontSize: 19, fontWeight: '600'},
+  navTitle: {flex: 1, color: '#FFFFFF', fontSize: 15, fontWeight: '600'},
+  catBtn: {paddingHorizontal: 12, paddingVertical: 8, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.1)'},
+  catBtnText: {color: '#E5E7EB', fontSize: 13, fontWeight: '500'},
+  quickBar: {gap: 8, paddingVertical: 2},
+  quickPill: {paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, backgroundColor: 'rgba(24,28,26,0.9)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', maxWidth: 260},
+  quickPillText: {color: '#E5ECE9', fontSize: 12, fontWeight: '500'},
+  sectionHeader: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 4, marginTop: 4},
+  sectionTitle: {color: '#1F3A31', fontSize: 17, fontWeight: '700'},
+  sectionMore: {color: '#3D5E52', fontSize: 13, fontWeight: '500'},
+  rankCard: {flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: 'rgba(26,30,28,0.88)', borderRadius: 18, padding: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)'},
+  rankBadge: {width: 24, height: 24, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  rankNum: {color: '#FFFFFF', fontSize: 12, fontWeight: '700'},
+  cover: {width: 56, height: 76, borderRadius: 8, overflow: 'hidden', backgroundColor: '#2A332F'},
+  coverFallback: {flex: 1, padding: 6, justifyContent: 'space-between', backgroundColor: '#2D423A'},
+  coverTitle: {color: '#E7F3EC', fontSize: 11, fontWeight: '600'},
+  coverFoot: {color: '#8CB0A0', fontSize: 8, textAlign: 'center'},
+  bookTitle: {color: '#FFFFFF', fontSize: 16, fontWeight: '600'},
+  bookAuthor: {color: '#A1B0AA', fontSize: 12},
+  bookIntro: {color: '#CBD5D0', fontSize: 12, lineHeight: 17},
+  darkCard: {backgroundColor: 'rgba(26,30,28,0.9)', borderRadius: 20, padding: 18, gap: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)'},
+  stateCard: {backgroundColor: 'rgba(26,30,28,0.84)', borderRadius: 18, padding: 22, alignItems: 'center', gap: 8},
+  heading: {color: '#FFFFFF', fontSize: 18, fontWeight: '700'},
+  muted: {color: '#9BA8A2', fontSize: 13, lineHeight: 20},
+  mutedDark: {color: '#35544A', fontSize: 13},
+  wait: {padding: 20, alignItems: 'center', gap: 8},
+  row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center'},
+  greenBtn: {backgroundColor: '#22B07D', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 16, alignSelf: 'flex-start'},
+  greenBtnText: {color: '#FFFFFF', fontSize: 14, fontWeight: '600'},
+  ghostBtn: {backgroundColor: '#262D2A', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 16, borderWidth: 1, borderColor: '#3A4440'},
+  ghostBtnText: {color: '#E5E7EB', fontSize: 14},
+  modalMask: {flex: 1, backgroundColor: '#00000088', justifyContent: 'center', padding: 20},
+  pickerSheet: {backgroundColor: '#1B201EF8', borderRadius: 22, padding: 18, gap: 12, borderWidth: 1, borderColor: '#323B37'},
+  serverRow: {padding: 12, borderRadius: 12, backgroundColor: '#121615', borderWidth: 1, borderColor: '#28312D', gap: 3},
+  serverRowActive: {borderColor: '#22B07D', backgroundColor: '#132720'},
+  serverLabel: {color: '#FFFFFF', fontSize: 14, fontWeight: '600'},
+  serverUrl: {color: '#9BA8A2', fontSize: 12},
+  modalHeader: {flexDirection: 'row', alignItems: 'center', padding: 16, gap: 12, backgroundColor: '#1B201E', borderBottomWidth: 1, borderColor: '#2A332F'},
+  chip: {paddingHorizontal: 14, paddingVertical: 9, borderRadius: 18, backgroundColor: '#232927', borderWidth: 1, borderColor: '#343D39'},
+  chipActive: {backgroundColor: '#22B07D', borderColor: '#22B07D'},
+  chipText: {color: '#D1D5DB', fontSize: 13},
+  filterInput: {flex: 1, minWidth: 140, backgroundColor: '#1E2422', color: '#FFFFFF', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: '#343D39'}
+});

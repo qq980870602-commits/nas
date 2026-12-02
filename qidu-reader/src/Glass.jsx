@@ -59,17 +59,27 @@ export function GlassInput({style,...props}) {
   return <GlassSurface style={{marginTop:flat.marginVertical??0,marginBottom:flat.marginBottom??flat.marginVertical??0,borderRadius:flat.borderRadius??22,shadowOpacity:.045}}><TextInput {...props} placeholderTextColor={props.placeholderTextColor||'#6B7F83'} style={[style,{position:'relative',zIndex:1,backgroundColor:'transparent',marginVertical:0,marginBottom:0,borderWidth:0,color:'#203B42'}]}/></GlassSurface>;
 }
 export function GlassTabs({items,value,onChange,style}) {
-  const appearance=useContext(Appearance);
   const [width,setWidth]=useState(0),position=useRef(new Animated.Value(0)).current;
   const {reduceMotion}=useContext(GlassPreferences);
-  const itemWidth=Math.max(0,(width-12)/items.length),index=Math.max(0,items.indexOf(value));
+  const itemWidth=Math.max(0,(width-16)/items.length),index=Math.max(0,items.indexOf(value));
   useEffect(()=>{
     if(!width||reduceMotion){position.setValue(index*itemWidth);return;}
-    const animation=Animated.spring(position,{toValue:index*itemWidth,useNativeDriver:true,speed:18,bounciness:6});animation.start();return()=>animation.stop();
+    const animation=Animated.spring(position,{toValue:index*itemWidth,useNativeDriver:true,speed:20,bounciness:5});animation.start();return()=>animation.stop();
   },[width,itemWidth,index,reduceMotion]);
-  return <GlassSurface prominent style={[style,{flexDirection:'row',padding:6}]} onLayout={e=>setWidth(e.nativeEvent.layout.width)}>
-    {width>0&&<Animated.View pointerEvents="none" style={{position:'absolute',top:6,bottom:6,left:6,width:itemWidth,borderRadius:32,borderWidth:1,borderColor:'#FFFFFFCC',backgroundColor:'#D1EEE378',transform:[{translateX:position}]}}><GlassMaterial radius={32}/></Animated.View>}
-    {items.map((item,i)=><Pressable key={item} accessibilityRole="tab" accessibilityLabel={item} accessibilityState={{selected:item===value}} onPress={()=>onChange(item)} style={{flex:1,minHeight:54,justifyContent:'center',alignItems:'center',gap:3}}>{appearance.bundledThemeEnabled&&bundledTabs[item]?<Image source={value===item?bundledTabs[item].selected:bundledTabs[item].normal} style={{width:31,height:31}} resizeMode='contain'/>:<Animated.Text style={{color:value===item?'#205E56':'#617A7E',fontSize:23}}>{{'书架':'▤','发现':'✧','书源':'◎','统计':'▥','设置':'◇','书签':'▣'}[item]}</Animated.Text>}{appearance.tabLabels!==false&&<Animated.Text style={{color:value===item?'#205E56':'#617A7E',fontSize:10,fontWeight:value===item?'700':'400'}}>{item}</Animated.Text>}</Pressable>)}
-  </GlassSurface>;
+  const icons={'书架':'▤','发现':'✦','书源':'✦','统计':'▥','设置':'◎','搜索':'⌕','书签':'▣'};
+  return <View style={[g.darkDock,style]} onLayout={e=>setWidth(e.nativeEvent.layout.width)}>
+    {width>0&&<Animated.View pointerEvents="none" style={{position:'absolute',top:6,bottom:6,left:8,width:itemWidth,alignItems:'center',justifyContent:'center',transform:[{translateX:position}]}}><View style={g.darkDockGlow}/></Animated.View>}
+    {items.map(item=>{
+      const active=item===value;
+      return <Pressable key={item} accessibilityRole="tab" accessibilityLabel={item} accessibilityState={{selected:active}} onPress={()=>onChange(item)} style={{flex:1,minHeight:54,justifyContent:'center',alignItems:'center',gap:2}}>
+        <Text style={{color:active?'#A7F3D0':'#9AA5A0',fontSize:20,fontWeight:active?'700':'400'}}>{icons[item]||'●'}</Text>
+        <Text style={{color:active?'#D1FAE5':'#8D9994',fontSize:10,fontWeight:active?'700':'400'}}>{item}</Text>
+      </Pressable>;
+    })}
+  </View>;
 }
-const g=StyleSheet.create({surface:{borderRadius:26,borderWidth:1,borderColor:'rgba(255,255,255,0.73)',shadowColor:'#375F69',shadowOpacity:.1,shadowRadius:18,shadowOffset:{width:0,height:8},elevation:3}});
+const g=StyleSheet.create({
+  surface:{borderRadius:26,borderWidth:1,borderColor:'rgba(255,255,255,0.73)',shadowColor:'#375F69',shadowOpacity:.1,shadowRadius:18,shadowOffset:{width:0,height:8},elevation:3},
+  darkDock:{flexDirection:'row',paddingHorizontal:8,paddingVertical:6,borderRadius:36,backgroundColor:'rgba(24,28,26,0.92)',borderWidth:1,borderColor:'rgba(255,255,255,0.16)',shadowColor:'#000',shadowOpacity:.28,shadowRadius:20,shadowOffset:{width:0,height:10},elevation:10},
+  darkDockGlow:{width:50,height:42,borderRadius:21,backgroundColor:'rgba(45,106,82,0.55)',borderWidth:1,borderColor:'rgba(110,231,183,0.45)'}
+});
