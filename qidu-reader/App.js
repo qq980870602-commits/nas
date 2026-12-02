@@ -33,8 +33,9 @@ import { configureDahuilangSessionProvider,configureDahuilangRouteListener } fro
 import { importSources, splitChapters } from './src/rules.mjs';
 import { search, catalog, chapterText, chapterData, bookInfo } from './src/source.mjs';
 import { downloadSourceText } from './src/source-import.mjs';
-const LIBRARY = FS.documentDirectory + 'qidu-library.json';
-if (Platform.OS !== 'web') configureDahuilangSessionProvider(readDahuilangSession);
+const LIBRARY = (FS.documentDirectory || '') + 'qidu-library.json';
+const WEB_LIBRARY_KEY = 'qidu.library.v1';
+configureDahuilangSessionProvider(readDahuilangSession);
 const initial = {
   books: [],
   sources: [],
@@ -116,7 +117,7 @@ function ReaderApp() {
       ...value
     } : b)
   }));
-  useEffect(()=>{configureDahuilangRouteListener((id,config)=>setData(d=>({...d,sources:d.sources.map(s=>s.bookSourceUrl===id?{...s,dahuilang:config}:s),books:d.books.map(b=>b.source?.bookSourceUrl===id?{...b,source:{...b.source,dahuilang:config}}:b)})));return()=>configureDahuilangRouteListener(()=>{});},[]);
+  useEffect(()=>{configureDahuilangRouteListener((id,patch)=>setData(d=>({...d,sources:d.sources.map(s=>s.bookSourceUrl===id?{...s,dahuilang:{...s.dahuilang,...patch}}:s),books:d.books.map(b=>b.source?.bookSourceUrl===id?{...b,source:{...b.source,dahuilang:{...b.source.dahuilang,...patch}}}:b)})));return()=>configureDahuilangRouteListener(()=>{});},[]);
   const dataRef=useRef(data);dataRef.current=data;
   const [cacheStatus,setCacheStatus]=useState({loading:false,done:0,total:0});
   const [readingActive,setReadingActive]=useState(AppState.currentState==='active');
@@ -148,9 +149,15 @@ function ReaderApp() {
     (async () => {
       try {
         const bundled=await loadBundledTheme();
-        const info = await FS.getInfoAsync(LIBRARY);
-        if (info.exists) {
-          const parsed = JSON.parse(await FS.readAsStringAsync(LIBRARY));
+        let rawText = null;
+        if (Platform.OS === 'web') {
+          try { rawText = globalThis.localStorage?.getItem(WEB_LIBRARY_KEY) ?? null; } catch {}
+        } else {
+          const info = await FS.getInfoAsync(LIBRARY);
+          if (info.exists) rawText = await FS.readAsStringAsync(LIBRARY);
+        }
+        if (rawText) {
+          const parsed = JSON.parse(rawText);
           if (!Array.isArray(parsed.books) || !Array.isArray(parsed.sources)) throw new Error('数据格式错误');
           setData({
             ...initial,
@@ -171,6 +178,10 @@ function ReaderApp() {
     const timer = setTimeout(() => {
       const snapshot = JSON.stringify(data);
       saveQueue.current = saveQueue.current.then(async () => {
+        if (Platform.OS === 'web') {
+          globalThis.localStorage?.setItem(WEB_LIBRARY_KEY, snapshot);
+          return;
+        }
         await FS.writeAsStringAsync(LIBRARY + '.tmp', snapshot);
         await FS.moveAsync({
           from: LIBRARY + '.tmp',
@@ -319,7 +330,7 @@ function ReaderApp() {
     if (kind === 'book') {
       if (!/\.txt$/i.test(asset.name)) throw new Error('本版本支持 UTF-8 编码 TXT 文件');
       if (asset.size > 5 * 1024 * 1024) throw new Error('当前版本请导入 5 MB 以内的 TXT');
-      const text = await FS.readAsStringAsync(asset.uri);
+      const text = await readPickedText(asset);
       if (!text.trim()) throw new Error('文件内容为空');
       const id = String(Date.now());
       const b = {
@@ -346,17 +357,50 @@ function ReaderApp() {
       updateSettings(kind === 'font' ? (()=>{const font={name:'UserFont'+Date.now(),label:asset.name,uri};return {font,fonts:[...(settings.fonts||[]),font]};})() : {[kind]:uri});
     }
   };
-  const addSources = text => {
-    const imported = importSources(text);
+  const readPickedText = async asset => {
+    if (Platform.OS === 'web') {
+      if (asset.file?.text) return await asset.file.text();
+      return await (await fetch(asset.uri)).text();
+    }
+    return await FS.readAsStringAsync(asset.uri);
+  };
+  const pickSourceFileText = async () => {
+    const result = await Picker.getDocumentAsync({type: '*/*', copyToCacheDirectory: true});
+    if (result.canceled) return null;
+    const asset = result.assets[0];
+    if (asset.size && asset.size > 16 * 1024 * 1024) throw new Error('书源文件超过 16 MB，请拆分后导入');
+    return await readPickedText(asset);
+  };
+  const saveRecentSourceUrl = url => {
+    if (!url) return;
+    setData(d => {
+      const prev = Array.isArray(d.settings.recentSourceUrls) ? d.settings.recentSourceUrls : [];
+      const next = [url, ...prev.filter(x => x !== url)].slice(0, 5);
+      return {...d, settings: {...d.settings, recentSourceUrls: next}};
+    });
+  };
+  const commitSources = chosen => {
+    if (!Array.isArray(chosen) || !chosen.length) return;
     setData(d => {
       const map = new Map(d.sources.map(x => [x.bookSourceUrl, x]));
-      imported.forEach(x => map.set(x.bookSourceUrl, x));
+      const updatedMap = new Map();
+      chosen.forEach(item => {
+        const old = map.get(item.bookSourceUrl);
+        const merged = old?.dahuilang ? {...item, dahuilang: {...old.dahuilang, ...(item.dahuilang || {})}} : item;
+        map.set(item.bookSourceUrl, merged);
+        updatedMap.set(item.bookSourceUrl, merged);
+      });
       return {
         ...d,
-        sources: [...map.values()]
+        sources: [...map.values()],
+        books: d.books.map(b => b.source?.bookSourceUrl && updatedMap.has(b.source.bookSourceUrl) ? {...b, source: updatedMap.get(b.source.bookSourceUrl)} : b)
       };
     });
     setSourceText('');
+  };
+  const addSources = text => {
+    const imported = importSources(text);
+    commitSources(imported);
     Alert.alert('书源已导入', `${imported.length} 个书源。请查看兼容提示后搜索。`);
   };
   const openBook = b => {
@@ -441,7 +485,7 @@ function ReaderApp() {
     }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button onPress={() => setBookId(null)}>‹ 书架</Button><Button onPress={()=>{setAnnotationIndex(lastParagraph.current||0);setPanel('段落批注');}}>批注</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button onPress={toggleSpeech}>{speaking ? '停止' : '朗读'}</Button><Button onPress={() => setPanel('排版')}>设置</Button></GlassSurface>}<ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button disabled={busy||book.index<=0} onPress={() => goChapter(book.index-1)}>上一章</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button disabled={busy||book.index>=book.chapters.length-1} onPress={() => goChapter(book.index+1)}>下一章</Button></GlassSurface>}{!toolbarVisible&&<TouchableOpacity accessibilityLabel='打开阅读菜单和设置' onPress={()=>setToolbarVisible(true)} style={{position:'absolute',top:16,right:8,zIndex:30,padding:10,opacity:.6}}><Text style={{color:readerColors.ink,fontSize:18}}>⋯</Text></TouchableOpacity>}{speaking&&settings.speechView==='专注'&&<GlassSurface style={{position:'absolute',bottom:90,left:20,right:20,padding:20}}><Text style={{fontSize:22,color:settings.ink}}>{readerParagraphs(chapter.content,settings).find(p=>p.index===speechParagraph)?.text}</Text><Button onPress={toggleSpeech}>停止朗读</Button></GlassSurface>}{panel==='目录'&&<ChapterDrawer book={book} busy={busy} onClose={()=>setPanel(null)} onSelect={goChapter}/>}<Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
               }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}</AppearanceProvider>;
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {
       text: '移除',

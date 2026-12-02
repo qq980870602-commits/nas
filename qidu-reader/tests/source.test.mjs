@@ -22,3 +22,39 @@ test('JSON 书源完整流程及分页拒绝',async()=>{
     await assert.rejects(()=>chapterText({...source,ruleContent:{content:'$.body',nextContentUrl:'$.next'}},chapters[0]),/分页/);
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
+test('支持 POST 搜索、正则替换、|| 备选与 && 合并规则',async()=>{
+  const server=http.createServer((req,res)=>{
+    let raw='';
+    req.on('data',c=>{raw+=c;});
+    req.on('end',()=>{
+      res.setHeader('Content-Type','text/html; charset=utf-8');
+      if(req.url==='/post-search'){
+        assert.equal(req.method,'POST');
+        assert.match(raw,/q=%E6%B5%8B%E8%AF%95/);
+        res.end('<div class="item"><a class="title" href="/b1">【精选】测试书</a><span class="alt-author">作者：张三</span></div>');
+      }else{
+        res.end('<div id="c"><p>正文一广告词</p><p>正文二</p></div>');
+      }
+    });
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const base=`http://127.0.0.1:${server.address().port}`;
+  try {
+    const source={
+      bookSourceUrl:base,
+      searchUrl:'/post-search,{"method":"POST","body":"q={{key}}&p={{page}}"}',
+      ruleSearch:{
+        bookList:'.item',
+        name:'.title@text##【精选】##',
+        author:'.missing@text||.alt-author@text##作者：##',
+        bookUrl:'.title@href'
+      },
+      ruleContent:{content:'#c p@text##广告词##'}
+    };
+    const books=await search(source,'测试');
+    assert.equal(books[0].title,'测试书');
+    assert.equal(books[0].author,'张三');
+    const text=await chapterText(source,{url:base+'/c1'});
+    assert.equal(text,'正文一\n\n正文二');
+  }finally{await new Promise(resolve=>server.close(resolve));}
+});

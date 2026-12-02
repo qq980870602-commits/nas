@@ -1,4 +1,4 @@
-name: Build Zhongyue Android compatibility
+name: Build Zhongyue iOS and Android
 on:
   push:
     branches: ['codex/qidu-ios*']
@@ -7,6 +7,34 @@ on:
 permissions:
   contents: read
 jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: qidu-reader
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: qidu-reader/package-lock.json
+      - name: Validate reader source
+        run: npm ci && npm test
+      - name: Build unsigned arm64 IPA
+        env:
+          EXPO_NO_TELEMETRY: '1'
+          QIDU_SKIP_NPM_CI: '1'
+        run: bash scripts/build-ios-unsigned.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Zhongyue-v0.10.8-unsigned-IPA
+          path: qidu-reader/artifacts/Qidu-unsigned.ipa
+          if-no-files-found: error
+
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -28,16 +56,16 @@ jobs:
           java-version: '17'
       - name: Validate reader source
         run: npm ci && npm test
-      - name: Build Android device APK
+      - name: Build Android device and emulator APK
         env:
           EXPO_NO_TELEMETRY: '1'
         run: |
           npx --no-install expo prebuild --platform android --no-install
           cd android
           chmod +x gradlew
-          ./gradlew :app:assembleRelease -x lint -x test --no-daemon --max-workers 2 -PreactNativeArchitectures=arm64-v8a
+          ./gradlew :app:assembleRelease -x lint -x test --no-daemon --max-workers 2 -PreactNativeArchitectures=arm64-v8a,x86_64
       - uses: actions/upload-artifact@v7
         with:
-          name: Zhongyue-v0.10.7-Android-APK
+          name: Zhongyue-v0.10.8-Android-APK
           path: qidu-reader/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error

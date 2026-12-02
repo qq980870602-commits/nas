@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang} from '../src/dahuilang.mjs';
+import {createDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang,isOfficialDahuilangHttps,normalizeServerOrigin} from '../src/dahuilang.mjs';
 const source={bookSourceName:'🍅大灰狼聚合5.9.30(vip完全版)',bookSourceUrl:'大灰狼融合VIP5.0',jsLib:"var host = ['https://one.example','http://unsafe.example','https://two.example'];globalThis.untrustedExecuted = true;"};
 test('段评正文使用会员会话，社区页面仅携带当前线路 Cookie',async()=>{
   const client=createDahuilangClient({sessionProvider:async()=>({token:'session',deviceId:'device',server:'https://one.example'}),fetcher:async(url,options)=>{
@@ -18,10 +18,22 @@ test('段评正文使用会员会话，社区页面仅携带当前线路 Cookie'
   const anonymous=createDahuilangClient();
   await assert.rejects(()=>anonymous.communityPage(source,'https://one.example/fanqie_comment'),/登录/);
 });
-test('静态识别线路，不执行书源脚本，限制版本与声明的地址',()=>{
-  assert.equal(isDahuilang(source),true);assert.deepEqual(dahuilangServers(source),['https://one.example','http://unsafe.example','https://two.example']);assert.equal(globalThis.untrustedExecuted,undefined);
-  assert.equal(isDahuilang({...source,bookSourceName:'大灰狼聚合5.9.31(vip完全版)'}),false);
-  assert.throws(()=>dahuilangConfig({...source,dahuilang:{server:'https://other.example'}}),/线路/);
+test('静态识别线路，不执行书源脚本，兼容大灰狼 5.x 并支持自定义服务器校验',()=>{
+  assert.equal(isDahuilang(source),true);
+  assert.equal(isDahuilang({...source,bookSourceName:'🍅大灰狼聚合5.11.14(vip完全版)'}),true);
+  assert.deepEqual(dahuilangServers(source),['https://one.example','http://unsafe.example','https://two.example']);
+  assert.equal(globalThis.untrustedExecuted,undefined);
+  assert.equal(isDahuilang({...source,bookSourceName:'大灰狼聚合6.0.0(vip完全版)'}),false);
+  assert.equal(isDahuilang({...source,bookSourceUrl:'其他未知书源'}),false);
+  assert.throws(()=>dahuilangConfig({...source,dahuilang:{server:'https://other.example'}}),/线路|服务器/);
+  const withCustom={...source,dahuilang:{customServer:'https://custom.langge.uk/path',server:'https://custom.langge.uk'}};
+  assert.equal(normalizeServerOrigin('https://custom.langge.uk/path'),'https://custom.langge.uk');
+  assert.equal(normalizeServerOrigin('ftp://bad.example'),null);
+  assert.equal(dahuilangServers(withCustom)[0],'https://custom.langge.uk');
+  assert.equal(dahuilangConfig(withCustom).server,'https://custom.langge.uk');
+  assert.equal(isOfficialDahuilangHttps('https://v5.langge.uk'),true);
+  assert.equal(isOfficialDahuilangHttps('http://219.154.201.122:5006'),false);
+  assert.equal(isOfficialDahuilangHttps('https://evil-langge.uk'),false);
 });
 test('付费适配登录→搜索→目录→正文，Cookie 不进入书籍数据',async()=>{
   const calls=[];let session=null;
