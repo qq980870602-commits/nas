@@ -25,6 +25,7 @@ import BookDetails from './src/BookDetails.jsx';
 import { metadataPatch } from './src/book-metadata.mjs';
 import { GlassProvider, AppearanceProvider, GlassSurface } from './src/Glass.jsx';
 import {appearanceDefaults,cleanTheme,themeFile,parseTheme} from './src/appearance.mjs';
+import {base64ToUint8Array,isZipBytes,parseQithemeArchive,uint8ArrayToBase64} from './src/qitheme.mjs';
 import {splitWithRules,validateTocRule} from './src/toc-rules.mjs';
 import {ReaderSettings,Choice} from './src/Customize.jsx';
 import { recordTime } from './src/stats.mjs';
@@ -457,11 +458,85 @@ function ReaderApp() {
     for(const key of ['appImage','image','startupImage','cardImageLight','cardImageDark','font']){const value=settings[key],uri=key==='font'?value?.uri:value;if(!uri)continue;if(key==='font'&&value.bundled){bundle.bundledFont='ZhongXingBi-Regular';continue;}const info=await FS.getInfoAsync(uri);if(!info.exists)continue;if(info.size>8*1024*1024)throw Error('单个主题素材超过 8MB，请先更换较小文件');total+=info.size;if(total>24*1024*1024)throw Error('主题素材总量超过 24MB');bundle.assets.push({key,ext:uri.split('.').pop().toLowerCase(),label:key==='font'?value.label:undefined,data:await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64})});}
     const uri=FS.cacheDirectory+'qidu-theme-'+Date.now()+'.json';await FS.writeAsStringAsync(uri,JSON.stringify(bundle));await Sharing.shareAsync(uri,{mimeType:'application/json',UTI:'public.json'});
   });
-  const importTheme=()=>run(async()=>{
-    const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;const asset=result.assets[0];if(asset.size>34*1024*1024)throw Error('主题文件不能超过 34MB');const text=await FS.readAsStringAsync(asset.uri),incoming=JSON.parse(text),config=parseTheme(text);if(incoming.assets&&!Array.isArray(incoming.assets))throw Error('主题素材格式错误');
-    const assets=incoming.assets||[];if(assets.length>6)throw Error('主题素材过多');for(const item of assets){if(!['appImage','image','startupImage','cardImageLight','cardImageDark','font'].includes(item.key)||!(item.key==='font'?['ttf','otf']:['png','jpg','jpeg','webp']).includes(item.ext)||typeof item.data!=='string'||item.data.length>12*1024*1024||!/^[A-Za-z0-9+/]*={0,2}$/.test(item.data))throw Error('主题素材不合法');}
-    for(const item of assets){const uri=FS.documentDirectory+'theme-'+item.key+'-'+Date.now()+'.'+item.ext;await FS.writeAsStringAsync(uri,item.data,{encoding:FS.EncodingType.Base64});if(item.key==='font'){const font={uri,name:'UserFont'+Date.now(),label:typeof item.label==='string'?item.label:'导入主题字体'};config.font=font;config.fonts=[...(settings.fonts||[]),font];}else config[item.key]=uri;}
-    if(incoming.bundledFont==='ZhongXingBi-Regular'){const font=(settings.fonts||[]).find(f=>f.bundled);if(font)config.font=font;}updateSettings(config);Alert.alert('主题已导入');
+  const importTheme = () => run(async () => {
+    const result = await Picker.getDocumentAsync({type: '*/*', copyToCacheDirectory: true});
+    if (result.canceled) return;
+    const asset = result.assets[0];
+    if (asset.size && asset.size > 50 * 1024 * 1024) throw Error('主题文件不能超过 50MB');
+
+    let bytes = null;
+    const looksLikeZip = /\.(qitheme|zip)$/i.test(asset.name || '');
+    if (Platform.OS === 'web') {
+      const buf = asset.file?.arrayBuffer ? await asset.file.arrayBuffer() : await (await fetch(asset.uri)).arrayBuffer();
+      bytes = new Uint8Array(buf);
+    } else if (looksLikeZip) {
+      const b64 = await FS.readAsStringAsync(asset.uri, {encoding: FS.EncodingType.Base64});
+      bytes = base64ToUint8Array(b64);
+    }
+
+    if (bytes && isZipBytes(bytes)) {
+      const archive = parseQithemeArchive(bytes);
+      const config = {...archive.settings};
+      if (archive.backgroundAsset) {
+        const mime = archive.backgroundAsset.ext === 'png' ? 'image/png' : archive.backgroundAsset.ext === 'webp' ? 'image/webp' : 'image/jpeg';
+        const b64 = uint8ArrayToBase64(archive.backgroundAsset.bytes);
+        if (Platform.OS === 'web') {
+          config.appImage = `data:${mime};base64,${b64}`;
+        } else {
+          const uri = FS.documentDirectory + 'qitheme-bg-' + Date.now() + '.' + archive.backgroundAsset.ext;
+          await FS.writeAsStringAsync(uri, b64, {encoding: FS.EncodingType.Base64});
+          config.appImage = uri;
+        }
+      }
+      if (archive.fontAsset) {
+        const existingBundled = (settings.fonts || []).find(f => f.bundled && (archive.fontFamily === f.name || /ZhongXingBi/i.test(archive.fontFamily)));
+        if (existingBundled) {
+          config.font = existingBundled;
+        } else if (Platform.OS !== 'web') {
+          const uri = FS.documentDirectory + 'qitheme-font-' + Date.now() + '.' + archive.fontAsset.ext;
+          await FS.writeAsStringAsync(uri, uint8ArrayToBase64(archive.fontAsset.bytes), {encoding: FS.EncodingType.Base64});
+          const font = {uri, name: 'QithemeFont' + Date.now(), label: archive.fontAsset.label || archive.name + '字体'};
+          config.font = font;
+          config.fonts = [...(settings.fonts || []), font];
+        }
+      }
+      updateSettings(config);
+      Alert.alert('主题已导入', `已成功导入主题「${archive.name}」${archive.backgroundAsset ? '（含背景图' + (archive.fontAsset ? '与字体）' : '）') : ''}`);
+      return;
+    }
+
+    const text = bytes ? new TextDecoder('utf-8').decode(bytes) : await readPickedText(asset);
+    const incoming = JSON.parse(text.replace(/^\uFEFF/, ''));
+    const config = parseTheme(text);
+    if (incoming.assets && !Array.isArray(incoming.assets)) throw Error('主题素材格式错误');
+    const assets = incoming.assets || [];
+    if (assets.length > 6) throw Error('主题素材过多');
+    for (const item of assets) {
+      if (!['appImage', 'image', 'startupImage', 'cardImageLight', 'cardImageDark', 'font'].includes(item.key)
+        || !(item.key === 'font' ? ['ttf', 'otf'] : ['png', 'jpg', 'jpeg', 'webp']).includes(item.ext)
+        || typeof item.data !== 'string'
+        || item.data.length > 12 * 1024 * 1024
+        || !/^[A-Za-z0-9+/]*={0,2}$/.test(item.data)) throw Error('主题素材不合法');
+    }
+    for (const item of assets) {
+      if (Platform.OS === 'web') {
+        if (item.key !== 'font') config[item.key] = `data:image/${item.ext === 'jpg' ? 'jpeg' : item.ext};base64,${item.data}`;
+      } else {
+        const uri = FS.documentDirectory + 'theme-' + item.key + '-' + Date.now() + '.' + item.ext;
+        await FS.writeAsStringAsync(uri, item.data, {encoding: FS.EncodingType.Base64});
+        if (item.key === 'font') {
+          const font = {uri, name: 'UserFont' + Date.now(), label: typeof item.label === 'string' ? item.label : '导入主题字体'};
+          config.font = font;
+          config.fonts = [...(settings.fonts || []), font];
+        } else config[item.key] = uri;
+      }
+    }
+    if (incoming.bundledFont === 'ZhongXingBi-Regular') {
+      const font = (settings.fonts || []).find(f => f.bundled);
+      if (font) config.font = font;
+    }
+    updateSettings(config);
+    Alert.alert('主题已导入');
   });
   const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · {(settings.fonts||[]).length} 个自定义字体</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>updateSettings({font:(settings.fonts||[]).find(f=>f.name===name)||null})}/><Choice items={[[1,'＋ 导入 TTF / OTF']]} onChange={()=>run(()=>pick('font'))}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})})}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>移除只取消字体列表引用，不影响书架。</Text></View>;
   const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;

@@ -1,6 +1,6 @@
 {
   "name": "zhongyue-reader",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "private": true,
   "main": "index.js",
   "scripts": {
@@ -33,6 +33,7 @@
     "expo-speech": "~14.0.8",
     "expo-splash-screen": "~31.0.13",
     "expo-status-bar": "~3.0.8",
+    "fflate": "^0.8.3",
     "htmlparser2": "^10.0.0",
     "opencc-js": "^1.4.2",
     "react": "19.1.0",

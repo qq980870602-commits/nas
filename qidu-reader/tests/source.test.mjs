@@ -13,13 +13,51 @@ test('CSS 书源完整搜索、目录、正文流程',async()=>{
     assert.equal((await search(legacy,'测试'))[0].title,'测试书');
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
-test('JSON 书源完整流程及分页拒绝',async()=>{
-  const server=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(req.url.startsWith('/s?')?{books:[{name:'JSON书',url:'/b'}]}:req.url==='/b'?{chapters:[{name:'第一节',url:'/c'}]}:{body:'JSON 正文'}));});
+test('JSON 书源完整流程及分页合并与循环保护',async()=>{
+  const server=http.createServer((req,res)=>{
+    res.setHeader('Content-Type','application/json');
+    if(req.url.startsWith('/s?'))res.end(JSON.stringify({books:[{name:'JSON书',url:'/b'}]}));
+    else if(req.url==='/b')res.end(JSON.stringify({chapters:[{name:'第一节',url:'/c'}]}));
+    else if(req.url==='/c')res.end(JSON.stringify({body:'JSON 正文第一页',next:'/c2'}));
+    else if(req.url==='/c2')res.end(JSON.stringify({body:'JSON 正文第二页'}));
+    else res.end(JSON.stringify({body:'循环页',next:'/loop'}));
+  });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const base=`http://127.0.0.1:${server.address().port}`;
-  try {const source={bookSourceUrl:base,searchUrl:'/s?q={{key}}',ruleSearch:{bookList:'$.books',name:'$.name',bookUrl:'$.url'},ruleToc:{chapterList:'$.chapters',chapterName:'$.name',chapterUrl:'$.url'},ruleContent:{content:'$.body'}};
-    const books=await search(source,'测试');assert.equal(books[0].title,'JSON书');const chapters=await catalog(source,books[0]);assert.equal(await chapterText(source,chapters[0]),'JSON 正文');
-    await assert.rejects(()=>chapterText({...source,ruleContent:{content:'$.body',nextContentUrl:'$.next'}},chapters[0]),/分页/);
+  try {
+    const source={bookSourceUrl:base,searchUrl:'/s?q={{key}}',ruleSearch:{bookList:'$.books',name:'$.name',bookUrl:'$.url'},ruleToc:{chapterList:'$.chapters',chapterName:'$.name',chapterUrl:'$.url'},ruleContent:{content:'$.body'}};
+    const books=await search(source,'测试');assert.equal(books[0].title,'JSON书');
+    const chapters=await catalog(source,books[0]);
+    assert.equal(await chapterText(source,chapters[0]),'JSON 正文第一页');
+    assert.equal(await chapterText({...source,ruleContent:{content:'$.body',nextContentUrl:'$.next'}},chapters[0]),'JSON 正文第一页\n\nJSON 正文第二页');
+    await assert.rejects(()=>chapterText({...source,ruleContent:{content:'$.body',nextContentUrl:'$.next'}},{url:base+'/loop'}),/循环/);
+  }finally{await new Promise(resolve=>server.close(resolve));}
+});
+test('支持 XPath 与多页目录自动合并（书海阁风格）',async()=>{
+  const server=http.createServer((req,res)=>{
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    if(req.url==='/toc1'){
+      res.end('<ul id="bookIndexList"><li><a href="/c1">第1章</a></li><li><a href="/c2">第2章</a></li></ul><div id="indexPager"><a href="/toc2">下一页</a></div>');
+    }else if(req.url==='/toc2'){
+      res.end('<ul id="bookIndexList"><li><a href="/c2">第2章</a></li><li><a href="/c3">第3章</a></li></ul><div id="indexPager"><span>末页</span></div>');
+    }else{
+      res.end('<div class="body"><p>正文内容</p></div>');
+    }
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const base=`http://127.0.0.1:${server.address().port}`;
+  try {
+    const source={
+      bookSourceUrl:base,
+      ruleToc:{
+        chapterList:'@css:#bookIndexList li',
+        chapterName:'@css:a@text',
+        chapterUrl:'@css:a@href',
+        nextTocUrl:'//div[@id="indexPager"]/a[normalize-space(.)="下一页"]/@href'
+      }
+    };
+    const chapters=await catalog(source,{url:base+'/toc1'});
+    assert.deepEqual(chapters.map(c=>c.title),['第1章','第2章','第3章']);
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
 test('支持 POST 搜索、正则替换、|| 备选与 && 合并规则',async()=>{

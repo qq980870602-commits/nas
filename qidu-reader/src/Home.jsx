@@ -632,7 +632,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.0</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.1</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -692,7 +692,7 @@ export default function Home(p) {
               </View>
 
               <View style={u.darkGroupCard}>
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.0" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.1" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -735,7 +735,7 @@ export default function Home(p) {
                         style={[u.sourceChipPill, active && u.sourceChipPillActive]}
                       >
                         <Text style={[u.sourceChipPillText, active && {color: '#fff', fontWeight: '700'}]}>
-                          {isDahuilang(item) ? '🍅 ' : ''}{item.bookSourceName}
+                          {isDahuilang(item) && !item.bookSourceName.includes('🍅') ? '🍅 ' : ''}{item.bookSourceName}
                         </Text>
                       </Pressable>
                     );
@@ -888,7 +888,7 @@ export default function Home(p) {
               )}
               {sheet === '关于众阅' && (
                 <View style={u.darkCard}>
-                  <Text style={u.total}>众阅 0.11.0</Text>
+                  <Text style={u.total}>众阅 0.11.1</Text>
                   <Text style={u.darkMuted}>
                     安卓 / iOS / 电脑网页版{'\n\n'}
                     支持大灰狼 5.x 完整 16 键控制台、黑绿极客风书源设置中心、智能书源导入与预览勾选、自动选线、阅读统计与 WebDAV 同步。{'\n\n'}

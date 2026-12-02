@@ -1,10 +1,30 @@
 import {isSudugu} from './source-types.mjs';
 import {isDahuilang} from './dahuilang.mjs';
 
-// Reject unsupported dynamic/XPath rules instead of silently returning the wrong book.
+export function isSupportedXPath(raw = '') {
+  const cleaned = String(raw || '').replace(/^@XPath:/i, '').trim();
+  if (!cleaned.startsWith('/')) return false;
+  // Reject complex XPath axes or unsupported functions
+  if (/::|\b(?:ancestor|descendant|following|preceding|parent|count|position|substring|concat|starts-with)\b/.test(cleaned)) {
+    return false;
+  }
+  return /^\/\/?[\w*.-]+(?:\[[^\]]+\])*(?:\/\/?[\w*.-]+(?:\[[^\]]+\])*)*(?:\/(?:@[\w:-]+|text\(\)))?$/.test(cleaned);
+}
+
+// Reject unsupported dynamic/complex XPath rules instead of silently returning the wrong book.
 export function assertRule(rule = '') {
-  if (/@js:|<js>|java\.|\{\{|@XPath:|^\/\//.test(rule))
-    throw new Error('此书源包含尚未兼容的 JS、XPath 或动态模板规则');
+  const text = String(rule || '');
+  if (/@js:|<js>|java\.|\{\{/.test(text)) {
+    throw new Error('此书源包含尚未兼容的 JS 或动态模板规则');
+  }
+  if (/^@XPath:|^\/\//i.test(text.trim())) {
+    const core = text.split('##')[0].trim();
+    for (const branch of core.split(/\|\||&&/).map(x => x.trim()).filter(Boolean)) {
+      if (/^@XPath:|^\/\//i.test(branch) && !isSupportedXPath(branch)) {
+        throw new Error('此书源包含尚未兼容的复杂 XPath 规则');
+      }
+    }
+  }
 }
 
 export function jsonValues(input, path) {
