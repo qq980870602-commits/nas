@@ -341,8 +341,13 @@ export async function chapterText(source, chapter) {
     if (seenPages.size >= maxPages) throw new Error('正文分页超出最大页数限制');
     seenPages.add(pageUrl);
 
-    const ctx = await load(pageUrl, source);
-    const part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+    let ctx = await load(pageUrl, source);
+    let part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+    if (!part) {
+      await new Promise(resolve => setTimeout(resolve, 600));
+      ctx = await load(pageUrl, source);
+      part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+    }
     if (part) chunks.push(part);
 
     if (!r.nextContentUrl) break;

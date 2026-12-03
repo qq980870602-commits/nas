@@ -1,4 +1,5 @@
 import ChapterDrawer from './src/ChapterDrawer.jsx';
+import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
 import {createChapterCache} from './src/chapter-cache.mjs';
 import {readingColors,cacheLimit} from './src/reading-policy.mjs';
@@ -122,18 +123,154 @@ function ReaderApp() {
   const dataRef=useRef(data);dataRef.current=data;
   const [cacheStatus,setCacheStatus]=useState({loading:false,done:0,total:0});
   const [readingActive,setReadingActive]=useState(AppState.currentState==='active');
+  const [catalogRefreshing,setCatalogRefreshing]=useState(false);
+  const [catalogNote,setCatalogNote]=useState('');
+  const [shelfRefreshing,setShelfRefreshing]=useState(false);
+  const [shelfNote,setShelfNote]=useState('');
+  const [chapterLoadError,setChapterLoadError]=useState('');
+  const autoHealMap=useRef(new Map());
+
+  const resolveBookSource = item => {
+    if (!item?.source) return null;
+    const latest = dataRef.current.sources.find(s => s.bookSourceUrl === item.source.bookSourceUrl);
+    if (!latest) return item.source;
+    return latest.dahuilang || item.source.dahuilang
+      ? {...latest, dahuilang: {...(item.source.dahuilang || {}), ...(latest.dahuilang || {})}}
+      : latest;
+  };
+
+  const refreshBookCatalog = async (targetBookId, {silent = false} = {}) => {
+    const target = dataRef.current.books.find(item => item.id === targetBookId);
+    if (!target?.source) return {added: 0, book: target};
+    const activeSource = resolveBookSource(target);
+    if (!silent) { setCatalogRefreshing(true); setCatalogNote('正在检查最新章节…'); }
+    try {
+      const freshChapters = await catalog(activeSource, {...target, url: target.originUrl || target.url});
+      const currentBook = dataRef.current.books.find(item => item.id === targetBookId) || target;
+      const merged = mergeRefreshedChapters(currentBook.chapters, freshChapters, currentBook.index);
+      const latestTitle = merged.chapters[merged.chapters.length - 1]?.title || currentBook.latestChapter;
+      const nextBook = {
+        ...currentBook,
+        source: activeSource,
+        chapters: merged.chapters,
+        index: merged.index,
+        latestChapter: latestTitle,
+        newChaptersCount: merged.added > 0 ? (currentBook.newChaptersCount || 0) + merged.added : (currentBook.newChaptersCount || 0),
+        catalogUpdatedAt: Date.now()
+      };
+      setData(d => ({
+        ...d,
+        books: d.books.map(b => b.id === targetBookId ? nextBook : b)
+      }));
+      if (!silent) {
+        setCatalogNote(merged.added > 0 ? `✓ 已刷新：新增 ${merged.added} 章（共 ${merged.chapters.length} 章）` : `已是最新目录（共 ${merged.chapters.length} 章）`);
+      }
+      return {added: merged.added, book: nextBook};
+    } catch (e) {
+      if (!silent) setCatalogNote('刷新失败：' + (e.message || String(e)));
+      throw e;
+    } finally {
+      if (!silent) setCatalogRefreshing(false);
+    }
+  };
+
+  const refreshBookshelf = async () => {
+    if (shelfRefreshing) return;
+    const onlineBooks = dataRef.current.books.filter(b => b.source);
+    if (!onlineBooks.length) {
+      setShelfNote('书架中暂无网络连载书籍');
+      setTimeout(() => setShelfNote(''), 2000);
+      return;
+    }
+    setShelfRefreshing(true);
+    setShelfNote(`正在刷新 ${onlineBooks.length} 本连载书籍…`);
+    let updatedBooks = 0, totalAdded = 0, failed = 0, cursor = 0;
+    try {
+      await Promise.all(Array.from({length: Math.min(3, onlineBooks.length)}, async () => {
+        while (cursor < onlineBooks.length) {
+          const item = onlineBooks[cursor++];
+          try {
+            const res = await refreshBookCatalog(item.id, {silent: true});
+            if (res.added > 0) { updatedBooks++; totalAdded += res.added; }
+          } catch {
+            failed++;
+          }
+        }
+      }));
+      const msg = totalAdded > 0
+        ? `✓ 刷新完成：${updatedBooks} 本书共更新 ${totalAdded} 章${failed ? `（${failed} 本跳过）` : ''}`
+        : failed
+          ? `刷新完成：暂无新章（${failed} 本暂时无法连接）`
+          : `✓ 已是最新（已检查 ${onlineBooks.length} 本书）`;
+      setShelfNote(msg);
+      setTimeout(() => setShelfNote(''), 3500);
+    } finally {
+      setShelfRefreshing(false);
+    }
+  };
+
+  const fetchSingleChapter = async (activeSource, c) => {
+    try {
+      return await chapterData(activeSource, c);
+    } catch (error) {
+      if (!isDahuilang(activeSource)) throw error;
+      return {
+        content: c.content || await chapterText(activeSource, c),
+        communityReviews: c.communityReviews || [],
+        communityLoaded: false,
+        communityError: error.message
+      };
+    }
+  };
+
   const cacheRef=useRef(null);
   if(!cacheRef.current)cacheRef.current=createChapterCache({
     getBook:id=>dataRef.current.books.find(item=>item.id===id),
     patchChapter:(id,index,payload)=>setData(value=>({...value,books:value.books.map(item=>item.id===id?{...item,chapters:item.chapters.map((c,i)=>i===index?{...c,...payload}:c)}:item)})),
-    fetchChapter:async (item,c)=>{try{return await chapterData(item.source,c);}catch(error){if(!isDahuilang(item.source))throw error;return {content:c.content||await chapterText(item.source,c),communityReviews:c.communityReviews||[],communityLoaded:false,communityError:error.message};}},
-    onStatus:setCacheStatus
+    fetchChapter:async (item,c,idx)=>{
+      const activeSource = resolveBookSource(item) || item.source;
+      try {
+        return await fetchSingleChapter(activeSource, c);
+      } catch (err) {
+        const msg = String(err?.message || err);
+        const healKey = `${item.id}:${idx}`;
+        const canHeal = /404|正文为空|章节信息不完整/.test(msg) && (Date.now() - (autoHealMap.current.get(healKey) || 0) > 60000);
+        if (!canHeal) throw err;
+        autoHealMap.current.set(healKey, Date.now());
+        try {
+          const refreshed = await refreshBookCatalog(item.id, {silent: true});
+          const freshChapter = refreshed.book?.chapters?.[idx] || refreshed.book?.chapters?.find(x => x.title === c.title);
+          if (!freshChapter) throw err;
+          return await fetchSingleChapter(resolveBookSource(refreshed.book) || activeSource, freshChapter);
+        } catch {
+          throw err;
+        }
+      }
+    },
+    onStatus:setCacheStatus,
+    throttleMs: 120
   });
   useEffect(()=>{const listener=AppState.addEventListener('change',state=>setReadingActive(state==='active'));return()=>listener.remove();},[]);
   useEffect(()=>{
+    setChapterLoadError('');
     const target=dataRef.current.books.find(item=>item.id===bookId);if(!ready||!readingActive||!target?.source)return;
-    let active=true;cacheRef.current.ensure(target.id,target.index).then(()=>{if(active)return cacheRef.current.prefetch(target.id,target.index,settings.prefetch);}).catch(error=>{if(active)Alert.alert('章节加载失败',error.message);});
-    return()=>{active=false;cacheRef.current.cancel();};
+    let active=true, prefetchTimer=null;
+    const isDhl = isDahuilang(resolveBookSource(target) || target.source);
+    cacheRef.current.ensure(target.id,target.index)
+      .then(()=>{
+        if(!active)return;
+        setChapterLoadError('');
+        // Wait briefly before background prefetch so jumping straight to the latest chapter won't trigger rate limits on chapter 1..100.
+        prefetchTimer = setTimeout(() => {
+          if (!active) return;
+          cacheRef.current.prefetch(target.id, target.index, settings.prefetch, {
+            concurrency: isDhl ? 2 : 1,
+            delayMs: isDhl ? 150 : 350
+          });
+        }, 1500);
+      })
+      .catch(error=>{if(active){setChapterLoadError(error.message||String(error));}});
+    return()=>{active=false;if(prefetchTimer)clearTimeout(prefetchTimer);cacheRef.current.cancel();};
   },[ready,readingActive,bookId,book?.index,book?.chapters.length,book?.source?.dahuilang?.server,book?.source?.dahuilang?.sessionVersion,settings.prefetch]);
   const run = async action => {
     if (busy) return;
@@ -406,50 +543,85 @@ function ReaderApp() {
   };
   const openBook = b => {
     setToolbarVisible(settings.readerStyle!=='极简');lastParagraph.current=0;
+    setCatalogNote('');
+    setChapterLoadError('');
     updateBook(b.id, {
-      lastRead: Date.now(),index:b.index,progress:b.progress||0
+      lastRead: Date.now(),index:b.index,progress:b.progress||0,newChaptersCount:0
     });
     setBookId(b.id);
-
   };
-  const loadChapter = async (b,index) => cacheRef.current.ensure(b.id,index,{force:true});
+  const loadChapter = async (b,index) => {
+    setChapterLoadError('');
+    try {
+      return await cacheRef.current.ensure(b.id,index,{force:true});
+    } catch (e) {
+      setChapterLoadError(e.message || String(e));
+      throw e;
+    }
+  };
   const goChapter = index => {
     const current=dataRef.current.books.find(item=>item.id===bookId);
-    if(!current||index<0||index>=current.chapters.length)return;
-    updateBook(current.id,{index,progress:index < current.index ? .999 : 0,lastRead:Date.now()});
+    if(!current)return;
+    if(index>=current.chapters.length){
+      if(current.source){
+        refreshBookCatalog(current.id).then(res=>{
+          if(res.added>0){
+            updateBook(current.id,{index:current.index+1,progress:0,lastRead:Date.now(),newChaptersCount:0});
+          } else {
+            Alert.alert('已是最新章','暂未发现更新章节，可稍后下拉书架或在目录中再次刷新。');
+          }
+        }).catch(e=>Alert.alert('检查更新失败',e.message||String(e)));
+      }
+      return;
+    }
+    if(index<0)return;
+    setChapterLoadError('');
+    updateBook(current.id,{index,progress:index < current.index ? .999 : 0,lastRead:Date.now(),newChaptersCount:0});
     setPanel(null);lastParagraph.current=0;
   };
   const addOnline = (item, selectedSource = source, readNow = true, startIndex, knownChapters) => run(async () => {
-    if (!selectedSource) throw new Error('请先选择书源');
-    const existing = data.books.find(b => b.originUrl === item.url && b.source?.bookSourceUrl === selectedSource.bookSourceUrl);
+    const resolved = (selectedSource && dataRef.current.sources.find(s => s.bookSourceUrl === selectedSource.bookSourceUrl)) || selectedSource;
+    if (!resolved) throw new Error('请先选择书源');
+    const existing = dataRef.current.books.find(b =>
+      (b.originUrl === item.url && b.source?.bookSourceUrl === resolved.bookSourceUrl)
+      || (b.title === item.title && (b.author || '') === (item.author || '') && b.source?.bookSourceUrl === resolved.bookSourceUrl)
+    );
     if (existing) {
-      if (readNow) openBook(startIndex===undefined?existing:{...existing,index:Math.max(0,Math.min(existing.chapters.length-1,startIndex)),progress:0});else Alert.alert('已在书架', existing.title);
+      if (readNow) openBook(startIndex===undefined?existing:{...existing,index:Math.max(0,Math.min(existing.chapters.length-1,startIndex)),progress:0});
+      else Alert.alert('已在书架', `《${existing.title}》已经在你的书架中`);
       return;
     }
     let info = item;
     if (!item.infoFetchedAt || Date.now() - item.infoFetchedAt > 300000) {
-      try {
-        info = await bookInfo(selectedSource, item);
-      } catch {}
+      try { info = await bookInfo(resolved, item); } catch {}
     }
-    const chapters = knownChapters?.length?knownChapters.map(c=>({...c})):await catalog(selectedSource, info);
+    const chapters = knownChapters?.length ? knownChapters.map(c => ({...c})) : await catalog(resolved, info);
+    if (!chapters.length) throw new Error('未能获取到该书目录，请检查书源规则或稍后重试');
     const b = {
       ...metadataPatch(info),
-      id: String(Date.now()),
-      title: info.title,
-      author: info.author,
-      source: selectedSource,
+      id: String(Date.now()) + '-' + Math.floor(Math.random() * 1000),
+      title: info.title || item.title,
+      author: info.author || item.author || '',
+      source: resolved,
       originUrl: item.url,
+      latestChapter: chapters[chapters.length - 1]?.title || info.latestChapter || '',
       chapters,
-      index: Math.max(0,Math.min(chapters.length-1,startIndex??0)),
-      progress: 0
+      index: Math.max(0, Math.min(chapters.length - 1, startIndex ?? 0)),
+      progress: 0,
+      lastRead: Date.now()
     };
-    if(readNow){let payload;try{payload=await chapterData(selectedSource,chapters[b.index]);}catch(error){if(!isDahuilang(selectedSource))throw error;payload={content:await chapterText(selectedSource,chapters[b.index]),communityReviews:[],communityLoaded:false,communityError:error.message};}Object.assign(b.chapters[b.index],payload,{cacheSourceOrigin:selectedSource.dahuilang?.server||''});}
-    setData(d => ({
-      ...d,
-      books: [b, ...d.books]
-    }));
-    if (readNow){setToolbarVisible(settings.readerStyle!=='极简');setBookId(b.id);}else Alert.alert('已加入书架', b.title);
+    // Always add to bookshelf immediately once catalog succeeds, never lose the book if chapter 1 temporarily fails.
+    setData(d => {
+      if (d.books.some(x => x.originUrl === b.originUrl && x.source?.bookSourceUrl === resolved.bookSourceUrl)) return d;
+      return {...d, books: [b, ...d.books]};
+    });
+    if (readNow) {
+      setToolbarVisible(settings.readerStyle !== '极简');
+      setChapterLoadError('');
+      setBookId(b.id);
+    } else {
+      Alert.alert('已加入书架', `《${b.title}》（共 ${chapters.length} 章）已加入书架`);
+    }
   });
   const importTts=text=>run(async()=>{const imported=parseTtsSources(text);updateSettings({ttsSources:[...(settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported]});Alert.alert('已导入朗读源',imported.length+' 个');});
   const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await FS.readAsStringAsync(result.assets[0].uri));updateSettings({ttsSources:[...(settings.ttsSources||[]),...imported]});});
@@ -555,17 +727,105 @@ function ReaderApp() {
         }} />}</ScrollView></SafeAreaView></Modal>;
   if (!ready) return <SafeAreaView style={[s.root,{backgroundColor:'#FBF5E8',justifyContent:'center',alignItems:'center',gap:18}]}><Image source={brandLogos.B} resizeMode='contain' style={{width:170,height:170}}/><Text style={s.subtitle}>正在打开众阅…</Text></SafeAreaView>;
   if(startupVisible)return <TouchableOpacity activeOpacity={1} style={{flex:1,backgroundColor:settings.startupBuiltinLogo?'#FBF5E8':settings.appBackground,justifyContent:'center',alignItems:'center'}} onPress={()=>setStartupVisible(false)}><Image source={{uri:settings.startupImage}} style={{width:settings.startupBuiltinLogo?'72%':'100%',height:settings.startupBuiltinLogo?'72%':'100%'}} resizeMode={settings.startupBuiltinLogo?'contain':'cover'}/></TouchableOpacity>;
-  if (book) return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><SafeAreaView style={[s.root, {
+  if (book) {
+    const isLastChapter = book.index >= book.chapters.length - 1;
+    const isBookmarked = (book.bookmarks || []).includes(book.index);
+    return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><SafeAreaView style={[s.root, {
       backgroundColor: readerColors.background
-    }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button onPress={() => setBookId(null)}>‹ 书架</Button><Button onPress={()=>{setAnnotationIndex(lastParagraph.current||0);setPanel('段落批注');}}>批注</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button onPress={toggleSpeech}>{speaking ? '停止' : '朗读'}</Button><Button onPress={() => setPanel('排版')}>设置</Button></GlassSurface>}<ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>{toolbarVisible&&<GlassSurface style={s.readerToolbar} prominent><Button disabled={busy||book.index<=0} onPress={() => goChapter(book.index-1)}>上一章</Button><Button onPress={() => setPanel('目录')}>目录</Button><Button disabled={busy||book.index>=book.chapters.length-1} onPress={() => goChapter(book.index+1)}>下一章</Button></GlassSurface>}{!toolbarVisible&&<TouchableOpacity accessibilityLabel='打开阅读菜单和设置' onPress={()=>setToolbarVisible(true)} style={{position:'absolute',top:16,right:8,zIndex:30,padding:10,opacity:.6}}><Text style={{color:readerColors.ink,fontSize:18}}>⋯</Text></TouchableOpacity>}{speaking&&settings.speechView==='专注'&&<GlassSurface style={{position:'absolute',bottom:90,left:20,right:20,padding:20}}><Text style={{fontSize:22,color:settings.ink}}>{readerParagraphs(chapter.content,settings).find(p=>p.index===speechParagraph)?.text}</Text><Button onPress={toggleSpeech}>停止朗读</Button></GlassSurface>}{panel==='目录'&&<ChapterDrawer book={book} busy={busy} onClose={()=>setPanel(null)} onSelect={goChapter}/>}<Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
+    }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />
+    {toolbarVisible && (
+      <View style={s.readerTopWrap}>
+        <TouchableOpacity onPress={() => setBookId(null)} accessibilityLabel="返回书架" style={s.readerCircleBtn}>
+          <Text style={s.readerCircleText}>‹</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => setDetailTarget(book)} style={s.readerTitlePill}>
+          <Text numberOfLines={1} style={s.readerPillTitle}>{book.title}</Text>
+          <Text numberOfLines={1} style={s.readerPillSub}>{book.source?.bookSourceName || '本地书籍'}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          disabled={catalogRefreshing}
+          onPress={() => {
+            if (book.source) {
+              refreshBookCatalog(book.id).then(res => {
+                Alert.alert('目录刷新完成', res.added > 0 ? `发现 ${res.added} 章更新（共 ${res.book.chapters.length} 章）` : `当前已是最新目录（共 ${res.book.chapters.length} 章）`);
+              }).catch(e => Alert.alert('刷新失败', e.message || String(e)));
+            } else {
+              toggleBookmark();
+            }
+          }}
+          accessibilityLabel={book.source ? '刷新最新目录' : '收藏书签'}
+          style={s.readerCircleBtn}
+        >
+          <Text style={s.readerCircleText}>{book.source ? (catalogRefreshing ? '…' : '↻') : (isBookmarked ? '★' : '☆')}</Text>
+        </TouchableOpacity>
+      </View>
+    )}
+    <View style={{flex: 1}}>
+      <ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>
+      {!!chapterLoadError && !chapter?.content && (
+        <View style={s.chapterErrCard}>
+          <Text style={s.chapterErrTitle}>本章加载失败：{chapterLoadError}</Text>
+          <View style={s.row}>
+            <Button onPress={() => run(() => loadChapter(book, book.index))}>↻ 重试本章</Button>
+            {!!book.source && (
+              <Button onPress={() => run(async () => {
+                await refreshBookCatalog(book.id);
+                await loadChapter(dataRef.current.books.find(x => x.id === book.id) || book, book.index);
+              })}>↻ 刷新目录后重试</Button>
+            )}
+          </View>
+        </View>
+      )}
+    </View>
+    {toolbarVisible && (
+      <GlassSurface style={s.readerBottomCard} prominent>
+        <View style={s.readerBottomRow}>
+          <Button disabled={busy || book.index <= 0} onPress={() => goChapter(book.index - 1)}>‹ 上一章</Button>
+          <Text style={s.readerCounter}>{book.index + 1} / {book.chapters.length}</Text>
+          {isLastChapter && book.source ? (
+            <Button disabled={busy || catalogRefreshing} onPress={() => goChapter(book.index + 1)}>
+              {catalogRefreshing ? '刷新中…' : '↻ 查更新'}
+            </Button>
+          ) : (
+            <Button disabled={busy || isLastChapter} onPress={() => goChapter(book.index + 1)}>下一章 ›</Button>
+          )}
+        </View>
+        <View style={s.readerBottomRow}>
+          <Button onPress={() => { setCatalogNote(''); setPanel('目录'); }}>目录</Button>
+          <Button onPress={() => { setAnnotationIndex(lastParagraph.current || 0); setPanel('段落批注'); }}>批注</Button>
+          <Button onPress={toggleBookmark} active={isBookmarked}>{isBookmarked ? '已书签' : '书签'}</Button>
+          <Button onPress={toggleSpeech} active={speaking}>{speaking ? '停止' : '朗读'}</Button>
+          <Button onPress={() => setPanel('排版')}>设置</Button>
+        </View>
+      </GlassSurface>
+    )}
+    {!toolbarVisible&&<TouchableOpacity accessibilityLabel='打开阅读菜单和设置' onPress={()=>setToolbarVisible(true)} style={{position:'absolute',top:16,right:8,zIndex:30,padding:10,opacity:.6}}><Text style={{color:readerColors.ink,fontSize:18}}>⋯</Text></TouchableOpacity>}
+    {speaking&&settings.speechView==='专注'&&<GlassSurface style={{position:'absolute',bottom:90,left:20,right:20,padding:20}}><Text style={{fontSize:22,color:settings.ink}}>{readerParagraphs(chapter.content,settings).find(p=>p.index===speechParagraph)?.text}</Text><Button onPress={toggleSpeech}>停止朗读</Button></GlassSurface>}
+    {panel==='目录'&&<ChapterDrawer
+      book={book}
+      busy={busy}
+      refreshing={catalogRefreshing}
+      refreshNote={catalogNote}
+      onRefreshCatalog={() => refreshBookCatalog(book.id).catch(() => {})}
+      onPrefetchAhead={() => {
+        setCatalogNote('正在后台缓存后续章节…');
+        cacheRef.current.prefetch(book.id, book.index, Math.max(20, settings.prefetch || 20))
+          .then(r => setCatalogNote(`缓存完成：已就绪 ${r.done}/${r.total} 章`))
+          .catch(e => setCatalogNote('缓存中断：' + (e.message || String(e))));
+      }}
+      onClose={()=>setPanel(null)}
+      onSelect={goChapter}
+    />}
+    <Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
               }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}</AppearanceProvider>;
+  }
   const updateDahuilangConfig = (selected, config) => setData(d => ({
     ...d,
     sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
     books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
   }));
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {
       text: '移除',
@@ -776,6 +1036,85 @@ const s = StyleSheet.create({
     alignItems: 'center',
     padding: 12,
     gap: 8
+  },
+  readerTopWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 10
+  },
+  readerCircleBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(255,255,255,0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.9)',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  readerCircleText: {
+    color: '#203B35',
+    fontSize: 22,
+    fontWeight: '600'
+  },
+  readerTitlePill: {
+    flex: 1,
+    backgroundColor: 'rgba(255,255,255,0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.9)',
+    borderRadius: 24,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    alignItems: 'center'
+  },
+  readerPillTitle: {
+    color: '#203B35',
+    fontSize: 15,
+    fontWeight: '600'
+  },
+  readerPillSub: {
+    color: '#5C7268',
+    fontSize: 11,
+    marginTop: 1
+  },
+  readerBottomCard: {
+    marginHorizontal: 12,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 24,
+    gap: 8
+  },
+  readerBottomRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6
+  },
+  readerCounter: {
+    color: '#3B584E',
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  chapterErrCard: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    top: '32%',
+    backgroundColor: 'rgba(24,28,26,0.94)',
+    borderRadius: 20,
+    padding: 18,
+    gap: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.16)'
+  },
+  chapterErrTitle: {
+    color: '#FDE68A',
+    fontSize: 14,
+    lineHeight: 21
   },
   catalog: {
     padding: 20,

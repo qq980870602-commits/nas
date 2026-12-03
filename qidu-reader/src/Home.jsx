@@ -10,6 +10,7 @@ import {
   ImageBackground,
   Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   TextInput,
@@ -343,12 +344,30 @@ export default function Home(p) {
       <StatusBar style="dark" />
       <LinearGradient colors={['#EFF5EA66', '#E3ECD944', '#D4E1CC88']} style={StyleSheet.absoluteFill} />
       <SafeAreaView style={{flex: 1}}>
-        <ScrollView contentContainerStyle={u.page} keyboardShouldPersistTaps="handled">
+        <ScrollView
+          contentContainerStyle={u.page}
+          keyboardShouldPersistTaps="handled"
+          refreshControl={
+            tab === '书架' && p.onRefreshShelf ? (
+              <RefreshControl
+                refreshing={!!p.shelfRefreshing}
+                onRefresh={p.onRefreshShelf}
+                tintColor="#22B07D"
+                colors={['#22B07D']}
+              />
+            ) : undefined
+          }
+        >
           {tab === '书架' && (
             <>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>书架</Text>
                 <View style={u.topActions}>
+                  {p.onRefreshShelf && (
+                    <Pressable disabled={!!p.shelfRefreshing} onPress={p.onRefreshShelf} style={u.circleBtn} accessibilityLabel="刷新连载更新">
+                      <Text style={u.circleBtnText}>{p.shelfRefreshing ? '…' : '↻'}</Text>
+                    </Pressable>
+                  )}
                   <Pressable onPress={importBook} style={u.circleBtn} accessibilityLabel="导入本地TXT">
                     <Text style={u.circleBtnText}>✎</Text>
                   </Pressable>
@@ -360,6 +379,10 @@ export default function Home(p) {
                   </Pressable>
                 </View>
               </View>
+
+              {!!p.shelfNote && (
+                <View style={u.noticeBar}><Text style={{color: '#A7F3D0', fontSize: 13}}>{p.shelfNote}</Text></View>
+              )}
 
               <View style={u.searchBar}>
                 <Text style={u.searchIcon}>⌕</Text>
@@ -431,6 +454,7 @@ export default function Home(p) {
                                 <Text numberOfLines={1} style={u.bookLatest}>● {b.latestChapter}</Text>
                               )}
                               <View style={u.badgeRow}>
+                                {b.newChaptersCount > 0 && <Text style={[u.pillTag, {backgroundColor: '#22B07D', color: '#FFFFFF', fontWeight: '700'}]}>+{b.newChaptersCount} 新章</Text>}
                                 {!!wordsText && <Text style={[u.pillTag, {backgroundColor: '#1E3A34', color: '#6EE7B7'}]}>{wordsText}</Text>}
                                 {!!b.category && <Text style={[u.pillTag, {backgroundColor: '#2B3330', color: '#CBD5D0'}]}>{String(b.category).split(/[,\s/]/)[0]}</Text>}
                                 {!!b.status && <Text style={[u.pillTag, {backgroundColor: '#3B234A', color: '#E879F9'}]}>{b.status}</Text>}
@@ -632,7 +656,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.1</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.2</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -692,7 +716,7 @@ export default function Home(p) {
               </View>
 
               <View style={u.darkGroupCard}>
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.1" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.2" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -888,7 +912,7 @@ export default function Home(p) {
               )}
               {sheet === '关于众阅' && (
                 <View style={u.darkCard}>
-                  <Text style={u.total}>众阅 0.11.1</Text>
+                  <Text style={u.total}>众阅 0.11.2</Text>
                   <Text style={u.darkMuted}>
                     安卓 / iOS / 电脑网页版{'\n\n'}
                     支持大灰狼 5.x 完整 16 键控制台、黑绿极客风书源设置中心、智能书源导入与预览勾选、自动选线、阅读统计与 WebDAV 同步。{'\n\n'}
