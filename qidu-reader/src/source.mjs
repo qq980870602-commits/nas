@@ -5,6 +5,12 @@ import {assertRule, isSupportedXPath, jsonValues, parseSearchRequest} from './ru
 import {isDahuilang, dahuilangClient} from './dahuilang.mjs';
 import {isSudugu} from './source-types.mjs';
 import {suduguClient} from './sudugu.mjs';
+import {extractCssSelectorForWait, hasDynamicHtmlRenderer, renderDynamicHtml} from './web-extract.mjs';
+
+const dynamicContentOrigins = new Set();
+export function isDynamicContentSource(source) {
+  try { return dynamicContentOrigins.has(new URL(source?.bookSourceUrl || '').origin); } catch { return false; }
+}
 
 function context(body) {
   try { return {json: JSON.parse(body)}; } catch { return {html: parseDocument(body)}; }
@@ -221,6 +227,7 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     }
     const headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36', ...baseHeaders, ...extraHeaders};
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
+    if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) throw new Error('请求失败 HTTP ' + response.status);
     return context(await response.text());
   } finally {
@@ -298,9 +305,20 @@ export async function catalog(source, book) {
   while (pageUrl) {
     if (seenPages.has(pageUrl)) break;
     if (seenPages.size >= maxPages) break;
+    if (seenPages.size > 0) await new Promise(resolve => setTimeout(resolve, 220));
     seenPages.add(pageUrl);
 
-    const ctx = await load(pageUrl, source);
+    let ctx;
+    try {
+      ctx = await load(pageUrl, source);
+    } catch (err) {
+      if (/429/.test(String(err?.message || ''))) {
+        await new Promise(resolve => setTimeout(resolve, 2200));
+        ctx = await load(pageUrl, source);
+      } else {
+        throw err;
+      }
+    }
     for (const item of rows(ctx, r.chapterList)) {
       const title = first(item, r.chapterName);
       const rawHref = first(item, r.chapterUrl);
@@ -335,19 +353,47 @@ export async function chapterText(source, chapter) {
   const seenPages = new Set();
   let pageUrl = chapter.url;
   const maxPages = 30;
+  let origin = '';
+  try { origin = new URL(chapter.url).origin; } catch {}
+  const waitSelector = extractCssSelectorForWait(r.content);
 
   while (pageUrl) {
     if (seenPages.has(pageUrl)) throw new Error('正文分页出现循环链接');
     if (seenPages.size >= maxPages) throw new Error('正文分页超出最大页数限制');
+    if (seenPages.size > 0) await new Promise(resolve => setTimeout(resolve, 220));
     seenPages.add(pageUrl);
 
-    let ctx = await load(pageUrl, source);
-    let part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+    let ctx = null;
+    let part = '';
+    const preferDynamic = origin && dynamicContentOrigins.has(origin) && hasDynamicHtmlRenderer();
+
+    if (preferDynamic) {
+      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
+      if (renderedHtml) {
+        ctx = context(renderedHtml);
+        part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      }
+    }
+
     if (!part) {
-      await new Promise(resolve => setTimeout(resolve, 600));
       ctx = await load(pageUrl, source);
       part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
     }
+
+    // Fallback to real native WebView rendering when static HTML returns an empty JS skeleton (e.g. book.washai.net)
+    if (!part && !preferDynamic && hasDynamicHtmlRenderer() && ctx && 'html' in ctx) {
+      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
+      if (renderedHtml) {
+        const dynamicCtx = context(renderedHtml);
+        const dynamicPart = values(dynamicCtx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        if (dynamicPart) {
+          ctx = dynamicCtx;
+          part = dynamicPart;
+          if (origin) dynamicContentOrigins.add(origin);
+        }
+      }
+    }
+
     if (part) chunks.push(part);
 
     if (!r.nextContentUrl) break;

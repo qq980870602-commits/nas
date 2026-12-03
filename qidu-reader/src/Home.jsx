@@ -656,7 +656,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.2</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.3</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -716,7 +716,7 @@ export default function Home(p) {
               </View>
 
               <View style={u.darkGroupCard}>
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.2" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.3" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -912,7 +912,7 @@ export default function Home(p) {
               )}
               {sheet === '关于众阅' && (
                 <View style={u.darkCard}>
-                  <Text style={u.total}>众阅 0.11.2</Text>
+                  <Text style={u.total}>众阅 0.11.3</Text>
                   <Text style={u.darkMuted}>
                     安卓 / iOS / 电脑网页版{'\n\n'}
                     支持大灰狼 5.x 完整 16 键控制台、黑绿极客风书源设置中心、智能书源导入与预览勾选、自动选线、阅读统计与 WebDAV 同步。{'\n\n'}

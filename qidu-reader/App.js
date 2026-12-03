@@ -1,4 +1,5 @@
 import ChapterDrawer from './src/ChapterDrawer.jsx';
+import WebPageExtractor from './src/WebPageExtractor.jsx';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
 import {createChapterCache} from './src/chapter-cache.mjs';
@@ -33,7 +34,7 @@ import { recordTime } from './src/stats.mjs';
 import DahuilangAccount, { readDahuilangSession } from './src/DahuilangAccount.jsx';
 import { configureDahuilangSessionProvider,configureDahuilangRouteListener } from './src/dahuilang.mjs';
 import { importSources, splitChapters } from './src/rules.mjs';
-import { search, catalog, chapterText, chapterData, bookInfo } from './src/source.mjs';
+import { search, catalog, chapterText, chapterData, bookInfo, isDynamicContentSource } from './src/source.mjs';
 import { downloadSourceText } from './src/source-import.mjs';
 const LIBRARY = (FS.documentDirectory || '') + 'qidu-library.json';
 const WEB_LIBRARY_KEY = 'qidu.library.v1';
@@ -184,19 +185,18 @@ function ReaderApp() {
     }
     setShelfRefreshing(true);
     setShelfNote(`正在刷新 ${onlineBooks.length} 本连载书籍…`);
-    let updatedBooks = 0, totalAdded = 0, failed = 0, cursor = 0;
+    let updatedBooks = 0, totalAdded = 0, failed = 0;
     try {
-      await Promise.all(Array.from({length: Math.min(3, onlineBooks.length)}, async () => {
-        while (cursor < onlineBooks.length) {
-          const item = onlineBooks[cursor++];
-          try {
-            const res = await refreshBookCatalog(item.id, {silent: true});
-            if (res.added > 0) { updatedBooks++; totalAdded += res.added; }
-          } catch {
-            failed++;
-          }
+      // Refresh serially per book to avoid triggering HTTP 429 on paginated sites like book.washai.net
+      for (const item of onlineBooks) {
+        try {
+          const res = await refreshBookCatalog(item.id, {silent: true});
+          if (res.added > 0) { updatedBooks++; totalAdded += res.added; }
+        } catch {
+          failed++;
         }
-      }));
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
       const msg = totalAdded > 0
         ? `✓ 刷新完成：${updatedBooks} 本书共更新 ${totalAdded} 章${failed ? `（${failed} 本跳过）` : ''}`
         : failed
@@ -234,7 +234,8 @@ function ReaderApp() {
       } catch (err) {
         const msg = String(err?.message || err);
         const healKey = `${item.id}:${idx}`;
-        const canHeal = /404|正文为空|章节信息不完整/.test(msg) && (Date.now() - (autoHealMap.current.get(healKey) || 0) > 60000);
+        // Only auto-refresh catalog on true HTTP 404 (stale chapter URL); never trigger full catalog refetch on 429 or empty body!
+        const canHeal = /HTTP\s*404\b|章节信息不完整/.test(msg) && (Date.now() - (autoHealMap.current.get(healKey) || 0) > 60000);
         if (!canHeal) throw err;
         autoHealMap.current.set(healKey, Date.now());
         try {
@@ -263,9 +264,12 @@ function ReaderApp() {
         // Wait briefly before background prefetch so jumping straight to the latest chapter won't trigger rate limits on chapter 1..100.
         prefetchTimer = setTimeout(() => {
           if (!active) return;
-          cacheRef.current.prefetch(target.id, target.index, settings.prefetch, {
+          const activeSrc = resolveBookSource(target) || target.source;
+          const dynamicSite = !isDhl && isDynamicContentSource(activeSrc);
+          const effectiveCount = dynamicSite ? Math.min(settings.prefetch ?? 5, 3) : settings.prefetch;
+          cacheRef.current.prefetch(target.id, target.index, effectiveCount, {
             concurrency: isDhl ? 2 : 1,
-            delayMs: isDhl ? 150 : 350
+            delayMs: isDhl ? 150 : dynamicSite ? 1400 : 450
           });
         }, 1500);
       })
@@ -1123,5 +1127,5 @@ const s = StyleSheet.create({
   }
 });
 export default function App() {
-  return <GlassProvider><ReaderApp /></GlassProvider>;
+  return <GlassProvider><ReaderApp /><WebPageExtractor /></GlassProvider>;
 }
