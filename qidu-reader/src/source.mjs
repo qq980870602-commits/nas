@@ -3,9 +3,87 @@ import {selectAll} from 'css-select';
 import {textContent, getInnerHTML} from 'domutils';
 import {assertRule, isSupportedXPath, jsonValues, parseSearchRequest} from './rules.mjs';
 import {isDahuilang, dahuilangClient} from './dahuilang.mjs';
-import {isSudugu} from './source-types.mjs';
+import {isSudugu, isShuhaiGe} from './source-types.mjs';
 import {suduguClient} from './sudugu.mjs';
 import {extractCssSelectorForWait, hasDynamicHtmlRenderer, renderDynamicHtml} from './web-extract.mjs';
+
+const SHUHAIGE_EXPLORE = [
+  {title: '全部书库', url: '/book/bookclass.html?page={{page}}', group: '书海阁分类'},
+  {title: '玄幻奇幻', url: '/book/bookclass.html?c=1&page={{page}}', group: '书海阁分类'},
+  {title: '武侠仙侠', url: '/book/bookclass.html?c=2&page={{page}}', group: '书海阁分类'},
+  {title: '都市言情', url: '/book/bookclass.html?c=3&page={{page}}', group: '书海阁分类'},
+  {title: '历史军事', url: '/book/bookclass.html?c=4&page={{page}}', group: '书海阁分类'},
+  {title: '科幻灵异', url: '/book/bookclass.html?c=5&page={{page}}', group: '书海阁分类'},
+  {title: '网游竞技', url: '/book/bookclass.html?c=6&page={{page}}', group: '书海阁分类'},
+  {title: '女生频道', url: '/book/bookclass.html?c=7&page={{page}}', group: '书海阁分类'},
+  {title: '次元同人', url: '/book/bookclass.html?c=8&page={{page}}', group: '书海阁分类'}
+];
+
+function htmlToPlainParagraphs(rawHtml) {
+  const cleaned = String(rawHtml || '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6])\s*>/gi, '\n\n');
+  return textContent(parseDocument(cleaned))
+    .split(/\r?\n+/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function parseExploreEntries(source) {
+  if (!source) return [];
+  const raw = typeof source.exploreUrl === 'string' ? source.exploreUrl.trim() : '';
+  const entries = [];
+  const seen = new Set();
+
+  if (raw && !/^<js>|^@js:/i.test(raw)) {
+    if (raw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        let group = '分类推荐';
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item.title !== 'string') continue;
+            const title = item.title.trim();
+            const url = typeof item.url === 'string' ? item.url.trim() : '';
+            if (!url) { if (title) group = title; continue; }
+            if (/^<js>|^@js:/i.test(url)) continue;
+            const key = title + '::' + url;
+            if (!seen.has(key)) { seen.add(key); entries.push({title, url, group}); }
+          }
+        }
+      } catch {}
+    } else {
+      let group = '分类推荐';
+      for (const line of raw.split(/\r?\n|&&/)) {
+        const clean = line.trim();
+        if (!clean) continue;
+        const sep = clean.indexOf('::');
+        if (sep < 0) continue;
+        const title = clean.slice(0, sep).trim();
+        const url = clean.slice(sep + 2).trim();
+        if (!url) { if (title) group = title; continue; }
+        if (/^<js>|^@js:/i.test(url)) continue;
+        const key = title + '::' + url;
+        if (!seen.has(key)) { seen.add(key); entries.push({title: title || '推荐', url, group}); }
+      }
+    }
+  }
+
+  if (!entries.length && isShuhaiGe(source) && source.ruleSearch?.bookList) {
+    return SHUHAIGE_EXPLORE.map(x => ({...x}));
+  }
+  return entries;
+}
+
+export function hasDiscovery(source) {
+  if (!source) return false;
+  if (isDahuilang(source) || isSudugu(source)) return true;
+  if (isShuhaiGe(source) && !!source.ruleSearch?.bookList) return true;
+  const hasRule = !!(source.ruleExplore?.bookList || source.ruleSearch?.bookList);
+  return hasRule && parseExploreEntries(source).length > 0;
+}
 
 const dynamicContentOrigins = new Set();
 export function isDynamicContentSource(source) {
@@ -166,10 +244,27 @@ function evalSingleRule(ctx, rawRule, list = false) {
     return list ? found : applyRegexParts(found, regexExpr);
   }
 
-  const parts = rule.replace(/^@css:/i, '').split('@');
-  const field = parts.length > 1 ? parts.pop() : 'text';
+  const trimmedRule = rule.replace(/^@css:/i, '').trim();
+  const DIRECT_FIELDS = new Set(['text', 'html', 'ownText', 'textNodes', 'href', 'src', 'title', 'alt', 'content', 'data-original', 'data-src']);
+  let parts, field;
+  if (trimmedRule.startsWith('@')) {
+    parts = [];
+    field = trimmedRule.slice(1).trim() || 'text';
+  } else if (!list && !trimmedRule.includes('@') && DIRECT_FIELDS.has(trimmedRule)) {
+    parts = [];
+    field = trimmedRule;
+  } else {
+    parts = trimmedRule.split('@');
+    if (list) {
+      field = 'text';
+    } else {
+      const last = parts[parts.length - 1]?.trim() || '';
+      field = parts.length > 1 && !/^(class|id|tag)\./.test(last) ? parts.pop() : 'text';
+    }
+  }
   let nodes = [ctx.html];
   for (let selector of parts) {
+    selector = selector.trim();
     if (!selector) continue;
     let index;
     if (/^(class|id|tag)\./.test(selector)) {
@@ -406,9 +501,56 @@ export async function chapterText(source, chapter) {
     pageUrl = nextUrl;
   }
 
-  const content = chunks.join('\n\n').trim();
+  const content = chunks
+    .map(chunk => /<(?:p|br|div)\b/i.test(chunk) ? htmlToPlainParagraphs(chunk) : chunk)
+    .join('\n\n')
+    .trim();
   if (!content) throw new Error('正文为空，请检查书源规则');
   return content;
+}
+
+function mapBookCards(ctx, rule, baseUrl) {
+  if (!rule?.bookList || !rule.name || !rule.bookUrl) throw new Error('缺少列表、书名或书籍链接规则');
+  const seen = new Set();
+  const list = [];
+  for (const item of rows(ctx, rule.bookList)) {
+    const title = first(item, rule.name);
+    const rawUrl = first(item, rule.bookUrl);
+    if (!title || !rawUrl) continue;
+    let url;
+    try { url = absolute(rawUrl, baseUrl); } catch { continue; }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    list.push({
+      title,
+      author: rule.author ? first(item, rule.author) : '',
+      intro: rule.intro ? first(item, rule.intro) : '',
+      category: rule.kind ? first(item, rule.kind) : '',
+      wordCount: rule.wordCount ? first(item, rule.wordCount) : '',
+      latestChapter: rule.lastChapter ? first(item, rule.lastChapter) : '',
+      coverUrl: rule.coverUrl ? (() => { try { return absolute(first(item, rule.coverUrl), baseUrl); } catch { return ''; } })() : '',
+      url
+    });
+  }
+  return list;
+}
+
+export async function discoveryCategories(source, options = {}) {
+  if (isDahuilang(source)) return dahuilangClient.discoveryCategories(source, options);
+  if (isSudugu(source)) return suduguClient.discoveryCategories(source, options);
+  return parseExploreEntries(source);
+}
+
+export async function discover(source, entry, page = 1) {
+  if (isDahuilang(source)) return dahuilangClient.discover(source, entry, page);
+  if (isSudugu(source)) return suduguClient.discover(source, entry, page);
+  if (!entry?.url) throw new Error('缺少发现分类地址');
+  const rawUrl = String(entry.url).replace(/\{\{page\}\}/g, String(page));
+  if (page > 1 && !String(entry.url).includes('{{page}}')) return [];
+  const targetUrl = /^https?:\/\//.test(rawUrl) ? rawUrl : absolute(rawUrl, source.bookSourceUrl);
+  const ctx = await load(targetUrl, source);
+  const rule = source.ruleExplore?.bookList ? source.ruleExplore : source.ruleSearch;
+  return mapBookCards(ctx, rule, targetUrl);
 }
 
 export async function chapterData(source, chapter) {

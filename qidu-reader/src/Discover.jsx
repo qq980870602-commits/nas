@@ -3,7 +3,7 @@ import {ThemeText as Text} from './Glass.jsx';
 import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {dahuilangConfig, dahuilangLineLabel, dahuilangServers, isDahuilang, resetDahuilangRouteCache} from './dahuilang.mjs';
-import {isSudugu} from './source-types.mjs';
+import {hasDiscovery} from './source.mjs';
 import {discoveryClient} from './discovery-client.mjs';
 import {discoveryHomeSections} from './discovery-home.mjs';
 import BookDetails from './BookDetails.jsx';
@@ -36,7 +36,10 @@ function RankBookCard({book, rank, onPress}) {
       <Cover book={book} />
       <View style={{flex: 1, gap: 4}}>
         <Text numberOfLines={1} style={s.bookTitle}>{book.title}</Text>
-        <Text numberOfLines={1} style={s.bookAuthor}>{book.author || book.originName || book.dahuilang?.source || '未知作者'}</Text>
+        <Text numberOfLines={1} style={s.bookAuthor}>
+          {book.author || book.originName || book.dahuilang?.source || '未知作者'}
+          {book.wordCount ? ` · ${book.wordCount}` : ''}
+        </Text>
         {!!book.intro && <Text numberOfLines={2} style={s.bookIntro}>{book.intro}</Text>}
       </View>
     </Pressable>
@@ -54,7 +57,7 @@ export default function Discover({
   client = discoveryClient,
   selectedSourceId
 }) {
-  const supported = sources.filter(item => isDahuilang(item) || isSudugu(item));
+  const supported = sources.filter(item => hasDiscovery(item));
   const [sourceId, setSourceId] = useState(selectedSourceId || supported[0]?.bookSourceUrl || '');
   useEffect(() => {
     if (selectedSourceId) setSourceId(selectedSourceId);
@@ -71,6 +74,13 @@ export default function Discover({
   const [channel, setChannel] = useState('男频');
   const [categories, setCategories] = useState([]);
   const [sections, setSections] = useState([]);
+  const [activeCatUrl, setActiveCatUrl] = useState('');
+  const [activeBooks, setActiveBooks] = useState([]);
+  const [activePage, setActivePage] = useState(0);
+  const [activeMore, setActiveMore] = useState(true);
+  const [activeBusy, setActiveBusy] = useState(false);
+  const [activeError, setActiveError] = useState('');
+
   const [categoryBusy, setCategoryBusy] = useState(false);
   const [categoryError, setCategoryError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -86,7 +96,7 @@ export default function Discover({
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState('');
 
-  const epoch = useRef(0), listEpoch = useRef(0), retryPage = useRef(1);
+  const epoch = useRef(0), listEpoch = useRef(0), genericEpoch = useRef(0), retryPage = useRef(1);
 
   const loadSection = async (plan, ticket) => {
     setSections(prev => prev.map(sec => sec.entry.url === plan.entry.url ? {...sec, status: 'loading', error: ''} : sec));
@@ -101,11 +111,35 @@ export default function Discover({
     }
   };
 
+  const loadGenericCategory = async (targetEntry, targetPage = 1, append = false) => {
+    if (!source || !targetEntry) return;
+    const ticket = ++genericEpoch.current;
+    setActiveBusy(true);
+    setActiveError('');
+    try {
+      const found = await client.discover(source, targetEntry, targetPage);
+      if (ticket !== genericEpoch.current) return;
+      const merged = [...new Map((append ? [...activeBooks, ...found] : found).map(b => [b.url, b])).values()];
+      setActiveBooks(merged);
+      setActivePage(targetPage);
+      const supportsPaging = String(targetEntry.url || '').includes('{{page}}');
+      setActiveMore(supportsPaging && found.length > 0 && (!append || merged.length > activeBooks.length));
+    } catch (error) {
+      if (ticket === genericEpoch.current) setActiveError(error.message || String(error));
+    } finally {
+      if (ticket === genericEpoch.current) setActiveBusy(false);
+    }
+  };
+
   useEffect(() => {
     const ticket = ++epoch.current;
     ++listEpoch.current;
+    ++genericEpoch.current;
     setCategories([]);
     setSections([]);
+    setActiveCatUrl('');
+    setActiveBooks([]);
+    setActiveError('');
     setEntry(null);
     setDetail(null);
     setCategoryError('');
@@ -115,16 +149,25 @@ export default function Discover({
       if (ticket !== epoch.current) return;
       setCategories(items);
       setGroup(items[0]?.group || '');
-      const plans = discoveryHomeSections(items);
-      setSections(plans.map(plan => ({...plan, status: 'loading', books: [], error: ''})));
-      if (!plans.length) setCategoryError('这个平台暂时没有可用推荐，可切换平台或频道。');
-      plans.forEach(plan => loadSection(plan, ticket));
+      if (!items.length) {
+        setCategoryError('这个书源暂时没有可用发现分类。');
+        return;
+      }
+      if (isDhl) {
+        const plans = discoveryHomeSections(items);
+        setSections(plans.map(plan => ({...plan, status: 'loading', books: [], error: ''})));
+        if (!plans.length) setCategoryError('这个平台暂时没有可用推荐，可切换平台或频道。');
+        plans.forEach(plan => loadSection(plan, ticket));
+      } else {
+        setActiveCatUrl(items[0].url);
+        loadGenericCategory(items[0], 1, false);
+      }
     }).catch(error => {
       if (ticket === epoch.current) setCategoryError(error.message);
     }).finally(() => {
       if (ticket === epoch.current) setCategoryBusy(false);
     });
-    return () => { epoch.current++; listEpoch.current++; };
+    return () => { epoch.current++; listEpoch.current++; genericEpoch.current++; };
   }, [source?.bookSourceUrl, server, platform, channel, refresh]);
 
   const loadBooks = async targetPage => {
@@ -157,7 +200,7 @@ export default function Discover({
     return (
       <View style={s.darkCard}>
         <Text style={s.heading}>发现推荐书房</Text>
-        <Text style={s.muted}>导入大灰狼或速读谷书源后，推荐榜单和线路控制台会直接展示在这里。</Text>
+        <Text style={s.muted}>导入大灰狼、书海阁、小原文学网或其他带发现规则的书源后，推荐榜单会直接展示在这里。</Text>
         <Pressable onPress={() => onSources && onSources()} style={s.greenBtn}>
           <Text style={s.greenBtnText}>＋ 前往导入书源</Text>
         </Pressable>
@@ -166,7 +209,16 @@ export default function Discover({
   }
 
   const groups = [...new Set(categories.map(item => item.group))];
-  const openEntry = item => { setFilters(false); setEntry(item); };
+  const activeCategory = categories.find(c => c.url === activeCatUrl) || categories[0];
+  const openEntry = item => {
+    setFilters(false);
+    if (isDhl) {
+      setEntry(item);
+    } else {
+      setActiveCatUrl(item.url);
+      loadGenericCategory(item, 1, false);
+    }
+  };
   const closeModal = () => { if (detail) setDetail(null); else if (entry) setEntry(null); else setFilters(false); };
 
   return (
@@ -177,8 +229,8 @@ export default function Discover({
             <Text style={s.navIconText}>‹</Text>
           </Pressable>
         )}
-        <Pressable onPress={() => onSources && onSources(source)} style={s.navIconBtn} accessibilityLabel="大灰狼登录与书源设置">
-          <Text style={s.navIconText}>⚙</Text>
+        <Pressable onPress={() => onSources && onSources(source)} style={s.navIconBtn} accessibilityLabel={isDhl ? '大灰狼登录与书源设置' : '搜索此书源'}>
+          <Text style={s.navIconText}>{isDhl ? '⚙' : '▤'}</Text>
         </Pressable>
         <Text numberOfLines={1} style={s.navTitle}>{source.bookSourceName}</Text>
         {onOpenSearch && (
@@ -192,22 +244,36 @@ export default function Discover({
       </View>
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.quickBar}>
-        {isDhl && (
-          <Pressable onPress={() => setServerPicker(true)} style={s.quickPill}>
-            <Text numberOfLines={1} style={s.quickPillText}>线路 {dahuilangLineLabel(server)} ({server}) ⌄</Text>
-          </Pressable>
+        {isDhl ? (
+          <>
+            <Pressable onPress={() => setServerPicker(true)} style={s.quickPill}>
+              <Text numberOfLines={1} style={s.quickPillText}>线路 {dahuilangLineLabel(server)} ({server}) ⌄</Text>
+            </Pressable>
+            <Pressable onPress={() => setFilters(true)} style={s.quickPill}>
+              <Text style={s.quickPillText}>来源 {platform} ⌄</Text>
+            </Pressable>
+            <Pressable onPress={() => setChannel(c => c === '男频' ? '女频' : '男频')} style={s.quickPill}>
+              <Text style={s.quickPillText}>频道 {channel} ⌄</Text>
+            </Pressable>
+          </>
+        ) : (
+          categories.map(cat => {
+            const selected = activeCategory?.url === cat.url;
+            return (
+              <Pressable
+                key={cat.title + ':' + cat.url}
+                onPress={() => {
+                  setActiveCatUrl(cat.url);
+                  loadGenericCategory(cat, 1, false);
+                }}
+                style={[s.quickPill, selected && s.quickPillActive]}
+              >
+                <Text style={[s.quickPillText, selected && {color: '#FFFFFF', fontWeight: '700'}]}>{cat.title}</Text>
+              </Pressable>
+            );
+          })
         )}
-        {isDhl && (
-          <Pressable onPress={() => setFilters(true)} style={s.quickPill}>
-            <Text style={s.quickPillText}>来源 {platform} ⌄</Text>
-          </Pressable>
-        )}
-        {isDhl && (
-          <Pressable onPress={() => setChannel(c => c === '男频' ? '女频' : '男频')} style={s.quickPill}>
-            <Text style={s.quickPillText}>频道 {channel} ⌄</Text>
-          </Pressable>
-        )}
-        <Pressable onPress={() => setRefresh(v => v + 1)} disabled={categoryBusy} style={s.quickPill}>
+        <Pressable onPress={() => setRefresh(v => v + 1)} disabled={categoryBusy || activeBusy} style={s.quickPill}>
           <Text style={s.quickPillText}>↻ 刷新</Text>
         </Pressable>
       </ScrollView>
@@ -217,7 +283,7 @@ export default function Discover({
           <Text style={{color: '#FBBF24', fontSize: 13, lineHeight: 20}}>{categoryError}</Text>
           <View style={s.row}>
             <Pressable onPress={() => setRefresh(v => v + 1)} style={s.greenBtn}><Text style={s.greenBtnText}>点击重试</Text></Pressable>
-            <Pressable onPress={() => onSources && onSources(source)} style={s.ghostBtn}><Text style={s.ghostBtnText}>打开登录与设置</Text></Pressable>
+            {isDhl && <Pressable onPress={() => onSources && onSources(source)} style={s.ghostBtn}><Text style={s.ghostBtnText}>打开登录与设置</Text></Pressable>}
           </View>
         </View>
       )}
@@ -225,39 +291,79 @@ export default function Discover({
       {categoryBusy && (
         <View style={s.wait}>
           <ActivityIndicator color="#22B07D" />
-          <Text style={s.mutedDark}>正在加载推荐榜单…</Text>
+          <Text style={s.mutedDark}>正在加载发现分类…</Text>
         </View>
       )}
 
-      {sections.map(section => (
-        <View key={section.entry.url} style={{gap: 10, marginBottom: 8}}>
-          <View style={s.sectionHeader}>
-            <Text style={s.sectionTitle}>{section.title}</Text>
-            <Pressable onPress={() => openEntry(section.entry)}>
-              <Text style={s.sectionMore}>查看全部 ›</Text>
-            </Pressable>
+      {isDhl ? (
+        sections.map(section => (
+          <View key={section.entry.url} style={{gap: 10, marginBottom: 8}}>
+            <View style={s.sectionHeader}>
+              <Text style={s.sectionTitle}>{section.title}</Text>
+              <Pressable onPress={() => openEntry(section.entry)}>
+                <Text style={s.sectionMore}>查看全部 ›</Text>
+              </Pressable>
+            </View>
+            {section.status === 'loading' ? (
+              <View style={s.stateCard}>
+                <ActivityIndicator color="#34D399" />
+                <Text style={s.muted}>正在加载…</Text>
+              </View>
+            ) : section.status === 'error' ? (
+              <Pressable onPress={() => loadSection(section, epoch.current)} style={s.stateCard}>
+                <Text style={{color: '#FBBF24', fontSize: 13}}>↻ 加载失败，点击重试</Text>
+                <Text numberOfLines={2} style={s.muted}>{section.error}</Text>
+              </Pressable>
+            ) : !section.books.length ? (
+              <View style={s.stateCard}><Text style={s.muted}>这个榜单暂时没有书籍</Text></View>
+            ) : (
+              <View style={{gap: 10}}>
+                {section.books.slice(0, 5).map((book, idx) => (
+                  <RankBookCard key={book.url} book={book} rank={idx} onPress={() => setDetail(book)} />
+                ))}
+              </View>
+            )}
           </View>
-          {section.status === 'loading' ? (
-            <View style={s.stateCard}>
-              <ActivityIndicator color="#34D399" />
-              <Text style={s.muted}>正在加载…</Text>
+        ))
+      ) : (
+        activeCategory && (
+          <View style={{gap: 10}}>
+            <View style={s.sectionHeader}>
+              <Text style={s.sectionTitle}>{activeCategory.title}</Text>
+              <Text style={s.sectionMore}>{activeBooks.length ? `已加载 ${activeBooks.length} 本` : ''}</Text>
             </View>
-          ) : section.status === 'error' ? (
-            <Pressable onPress={() => loadSection(section, epoch.current)} style={s.stateCard}>
-              <Text style={{color: '#FBBF24', fontSize: 13}}>↻ 加载失败，点击重试</Text>
-              <Text numberOfLines={2} style={s.muted}>{section.error}</Text>
-            </Pressable>
-          ) : !section.books.length ? (
-            <View style={s.stateCard}><Text style={s.muted}>这个榜单暂时没有书籍</Text></View>
-          ) : (
-            <View style={{gap: 10}}>
-              {section.books.slice(0, 5).map((book, idx) => (
-                <RankBookCard key={book.url} book={book} rank={idx} onPress={() => setDetail(book)} />
-              ))}
-            </View>
-          )}
-        </View>
-      ))}
+            {activeBusy && !activeBooks.length && (
+              <View style={s.stateCard}>
+                <ActivityIndicator color="#34D399" />
+                <Text style={s.muted}>正在加载「{activeCategory.title}」书单…</Text>
+              </View>
+            )}
+            {!!activeError && (
+              <View style={s.darkCard}>
+                <Text style={{color: '#FBBF24', fontSize: 13, lineHeight: 20}}>{activeError}</Text>
+                <Pressable onPress={() => loadGenericCategory(activeCategory, activePage || 1, false)} style={s.greenBtn}>
+                  <Text style={s.greenBtnText}>点击重试</Text>
+                </Pressable>
+              </View>
+            )}
+            {activeBooks.map((book, idx) => (
+              <RankBookCard key={book.url} book={book} rank={idx} onPress={() => setDetail(book)} />
+            ))}
+            {!activeBusy && !activeError && !activeBooks.length && (
+              <View style={s.stateCard}><Text style={s.muted}>当前分类暂时没有解析到书籍。</Text></View>
+            )}
+            {!!activeBooks.length && activeMore && (
+              <Pressable
+                disabled={activeBusy}
+                onPress={() => loadGenericCategory(activeCategory, activePage + 1, true)}
+                style={[s.greenBtn, {alignSelf: 'center', marginTop: 4}, activeBusy && {opacity: 0.5}]}
+              >
+                <Text style={s.greenBtnText}>{activeBusy ? '正在加载更多…' : '加载下一页'}</Text>
+              </Pressable>
+            )}
+          </View>
+        )
+      )}
 
       <Modal visible={serverPicker} transparent animationType="fade" onRequestClose={() => setServerPicker(false)}>
         <Pressable style={s.modalMask} onPress={() => setServerPicker(false)}>
@@ -297,7 +403,7 @@ export default function Discover({
       <Modal visible={filters || !!entry || !!detail} animationType="slide" onRequestClose={closeModal}>
         <SafeAreaView style={{flex: 1, backgroundColor: '#131716'}}>
           <View style={s.modalHeader}>
-            <Text numberOfLines={1} style={[s.heading, {flex: 1}]}>{detail ? '作品详情' : entry ? entry.title : '分类与筛选'}</Text>
+            <Text numberOfLines={1} style={[s.heading, {flex: 1}]}>{detail ? '作品详情' : entry ? entry.title : '分类与切换书源'}</Text>
             <Pressable onPress={closeModal} style={s.ghostBtn}>
               <Text style={s.ghostBtnText}>{detail && entry ? '返回榜单' : '完成'}</Text>
             </Pressable>
@@ -332,7 +438,7 @@ export default function Discover({
               </>
             ) : (
               <View style={{gap: 14}}>
-                <Text style={s.muted}>切换书源、平台、频道或具体分类榜单：</Text>
+                <Text style={s.muted}>切换支持发现页的书源或具体分类榜单：</Text>
                 <View style={s.row}>
                   {supported.map(item => (
                     <Pressable key={item.bookSourceUrl} onPress={() => setSourceId(item.bookSourceUrl)} style={[s.chip, source.bookSourceUrl === item.bookSourceUrl && s.chipActive]}>
@@ -364,16 +470,18 @@ export default function Discover({
                     </View>
                   </>
                 )}
+                {groups.length > 1 && (
+                  <View style={s.row}>
+                    {groups.map(value => (
+                      <Pressable key={value} onPress={() => setGroup(value)} style={[s.chip, group === value && s.chipActive]}>
+                        <Text style={[s.chipText, group === value && {color: '#fff'}]}>{value}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
                 <View style={s.row}>
-                  {groups.map(value => (
-                    <Pressable key={value} onPress={() => setGroup(value)} style={[s.chip, group === value && s.chipActive]}>
-                      <Text style={[s.chipText, group === value && {color: '#fff'}]}>{value}</Text>
-                    </Pressable>
-                  ))}
-                </View>
-                <View style={s.row}>
-                  {categories.filter(item => item.group === group).map(item => (
-                    <Pressable key={item.url} onPress={() => openEntry(item)} style={s.chip}>
+                  {categories.filter(item => !group || item.group === group).map(item => (
+                    <Pressable key={item.title + ':' + item.url} onPress={() => openEntry(item)} style={s.chip}>
                       <Text style={s.chipText}>{item.title}</Text>
                     </Pressable>
                   ))}
@@ -396,6 +504,7 @@ const s = StyleSheet.create({
   catBtnText: {color: '#E5E7EB', fontSize: 13, fontWeight: '500'},
   quickBar: {gap: 8, paddingVertical: 2},
   quickPill: {paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, backgroundColor: 'rgba(24,28,26,0.9)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', maxWidth: 260},
+  quickPillActive: {backgroundColor: '#22B07D', borderColor: '#22B07D'},
   quickPillText: {color: '#E5ECE9', fontSize: 12, fontWeight: '500'},
   sectionHeader: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 4, marginTop: 4},
   sectionTitle: {color: '#1F3A31', fontSize: 17, fontWeight: '700'},

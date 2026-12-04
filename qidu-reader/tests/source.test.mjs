@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {search,catalog,chapterText,isDynamicContentSource} from '../src/source.mjs';
+import {search,catalog,chapterText,isDynamicContentSource,hasDiscovery,parseExploreEntries,discoveryCategories,discover} from '../src/source.mjs';
+import {parseSearchRequest} from '../src/rules.mjs';
 import {configureDynamicHtmlRenderer,extractCssSelectorForWait} from '../src/web-extract.mjs';
 test('CSS 书源完整搜索、目录、正文流程',async()=>{
   const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/html; charset=utf-8');res.end(req.url.startsWith('/search')?'<div class="book"><a href="/book">测试书</a><span>作者甲</span></div>':req.url==='/book'?'<a class="toc" href="/toc">目录</a>':req.url==='/toc'?'<div class="chapter"><a href="/chapter">第一章</a></div>':'<div id="content"><p>测试段落一。</p><p>测试段落二。</p></div>');});
@@ -127,5 +128,115 @@ test('静态HTML为空骨架时自动触发动态WebView渲染兜底并记忆该
   }finally{
     configureDynamicHtmlRenderer(null);
     await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test('通用书源发现页：解析换行/JSON分类、自动支持书海阁、翻页与 ruleSearch 回退',async()=>{
+  const shuhai = {
+    bookSourceUrl: 'https://book.washai.net',
+    bookSourceName: '书海阁（v4）',
+    enabledExplore: false,
+    ruleSearch: {bookList: 'article.classBookCard', name: 'h4@text', bookUrl: 'a@href'}
+  };
+  assert.equal(hasDiscovery(shuhai), true);
+  const shuhaiEntries = parseExploreEntries(shuhai);
+  assert.equal(shuhaiEntries.length, 9);
+  assert.equal(shuhaiEntries[0].title, '全部书库');
+  assert.match(shuhaiEntries[1].url, /c=1&page=\{\{page\}\}/);
+
+  const jsonExploreSource = {
+    bookSourceUrl: 'https://example.test',
+    exploreUrl: JSON.stringify([
+      {title: '男频分组', url: ''},
+      {title: '玄幻榜', url: '/rank/1?p={{page}}'},
+      {title: '跳过JS', url: '@js:bad()'}
+    ]),
+    ruleExplore: {bookList: '.item', name: '.n@text', bookUrl: 'a@href'}
+  };
+  const jsonEntries = parseExploreEntries(jsonExploreSource);
+  assert.equal(jsonEntries.length, 1);
+  assert.equal(jsonEntries[0].group, '男频分组');
+  assert.equal(jsonEntries[0].title, '玄幻榜');
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/list/1_1.html') {
+      res.end('<div class="b"><a href="/book/1" title="发现书一">发现书一</a><span class="au">作者A</span><img src="/c1.jpg"></div>');
+    } else if (req.url === '/list/1_2.html') {
+      res.end('<div class="b"><a href="/book/2" title="发现书二">发现书二</a><span class="au">作者B</span></div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const source = {
+      bookSourceUrl: base,
+      exploreUrl: '分类头部::\n玄幻::/list/1_{{page}}.html\n无翻页::/list/1_1.html',
+      ruleExplore: {bookList: '.b', name: 'a@text', author: '.au@text', bookUrl: 'a@href', coverUrl: 'img@src'}
+    };
+    assert.equal(hasDiscovery(source), true);
+    const cats = await discoveryCategories(source);
+    assert.equal(cats.length, 2);
+    assert.equal(cats[0].group, '分类头部');
+
+    const p1 = await discover(source, cats[0], 1);
+    assert.equal(p1.length, 1);
+    assert.equal(p1[0].title, '发现书一');
+    assert.equal(p1[0].author, '作者A');
+    assert.equal(p1[0].coverUrl, base + '/c1.jpg');
+
+    const p2 = await discover(source, cats[0], 2);
+    assert.equal(p2.length, 1);
+    assert.equal(p2[0].title, '发现书二');
+
+    // 不含 {{page}} 的分类翻第 2 页返回空数组，避免重复刷出第 1 页
+    const p2NoPage = await discover(source, cats[1], 2);
+    assert.deepEqual(p2NoPage, []);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('小原文学网风格：id.newlist@tag.a 链式目录、@title/href、@html 正文转纯文本与 POST 表单静态提取',async()=>{
+  const jsSearch = `@js:\nvar U = 'https://www.min-yuan.com';\nvar options = { method: 'POST', body: 'searchkey=' + java.encodeURI(key) };\nU + '/search/,' + JSON.stringify(options)`;
+  const req = parseSearchRequest({bookSourceUrl: 'https://www.min-yuan.com', searchUrl: jsSearch}, '剑来');
+  assert.equal(req.url, 'https://www.min-yuan.com/search/');
+  assert.equal(req.method, 'POST');
+  assert.equal(req.body, 'searchkey=%E5%89%91%E6%9D%A5');
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/book/100/') {
+      res.end('<div id="newlist"><a href="/book/100/1.html" title="第1章 初入江湖">第1章</a><a href="/book/100/2.html" title="第2章 风云起">第2章</a></div>');
+    } else if (req.url === '/book/100/1.html') {
+      res.end('<div id="booktxt"><p>第一段内容。</p><br><p>第二段内容。</p><script>bad()</script></div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const source = {
+      bookSourceUrl: base,
+      ruleToc: {
+        chapterList: 'id.newlist@tag.a',
+        chapterName: '@title',
+        chapterUrl: 'href'
+      },
+      ruleContent: {
+        content: 'id.booktxt@html'
+      }
+    };
+    const chapters = await catalog(source, {url: base + '/book/100/'});
+    assert.deepEqual(chapters.map(c => c.title), ['第1章 初入江湖', '第2章 风云起']);
+    assert.equal(chapters[0].url, base + '/book/100/1.html');
+
+    const text = await chapterText(source, chapters[0]);
+    assert.equal(text, '第一段内容。\n\n第二段内容。');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });

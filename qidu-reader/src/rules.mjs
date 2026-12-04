@@ -141,6 +141,23 @@ export function searchAddress(source, keyword, page = 1) {
 export function parseSearchRequest(source, keyword, page = 1) {
   const rule = source.searchUrl;
   if (!rule || typeof rule !== 'string') throw new Error('书源缺少搜索地址');
+  // Safely extract static POST form search patterns written inside simple @js blocks (never eval scripts)
+  if (/^@js:|^<js>/i.test(rule.trim())) {
+    const baseMatch = /['"](https?:\/\/[^'"\s]+)['"]/.exec(rule);
+    const baseUrl = baseMatch?.[1] || (/^https?:\/\//.test(source.bookSourceUrl || '') ? source.bookSourceUrl : '');
+    const pathMatch = /['"](\/[^'",\s]+),['"]/.exec(rule);
+    const methodMatch = /['"]?method['"]?\s*:\s*['"](POST|GET)['"]/i.exec(rule);
+    const bodyKeyMatch = /['"]?body['"]?\s*:\s*['"]([a-zA-Z0-9_-]+=)['"]\s*\+/.exec(rule);
+    if (baseUrl && pathMatch && methodMatch && bodyKeyMatch) {
+      const targetUrl = new URL(pathMatch[1], baseUrl).href;
+      return {
+        url: targetUrl,
+        method: methodMatch[1].toUpperCase(),
+        headers: {'Content-Type': 'application/x-www-form-urlencoded', Referer: baseUrl.replace(/\/+$/, '') + '/'},
+        body: bodyKeyMatch[1] + encodeURIComponent(keyword)
+      };
+    }
+  }
   const splitMatch = /^([\s\S]+?),\s*(\{[\s\S]*\})\s*$/.exec(rule.trim());
   if (!splitMatch) {
     return {url: searchAddress(source, keyword, page), method: 'GET', headers: {}, body: undefined};

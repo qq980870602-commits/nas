@@ -22,7 +22,7 @@ import {LinearGradient} from 'expo-linear-gradient';
 import {StatusBar} from 'expo-status-bar';
 import {dayKey, recentDays, streak} from './stats.mjs';
 import {dahuilangConfig, dahuilangLineLabel, isDahuilang} from './dahuilang.mjs';
-import {isSudugu} from './source-types.mjs';
+import {hasDiscovery} from './source.mjs';
 import Discover from './Discover.jsx';
 import ReplacementSettings from './ReplacementSettings.jsx';
 import {AppearanceSettings, Step, TocSettings} from './Customize.jsx';
@@ -537,14 +537,14 @@ export default function Home(p) {
                 <View style={u.sourceGrid}>
                   {filteredSources.map((x, i) => {
                     const isDhl = isDahuilang(x);
-                    const isSdg = isSudugu(x);
+                    const canDiscover = hasDiscovery(x);
                     return (
                       <Pressable
                         key={x.bookSourceUrl}
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (isDhl || isSdg) setTab('发现');
+                          if (canDiscover) setTab('发现');
                           else openSearchTab(x);
                         }}
                         onLongPress={() => (isDhl ? openDhlConsole(x) : confirmDeleteSource(x))}
@@ -578,17 +578,17 @@ export default function Home(p) {
                 <View style={{gap: 10}}>
                   {filteredSources.map((x, i) => {
                     const isDhl = isDahuilang(x);
-                    const isSdg = isSudugu(x);
+                    const canDiscover = hasDiscovery(x);
                     const routeLabel = isDhl
                       ? (() => { try { return dahuilangLineLabel(dahuilangConfig(x).server); } catch { return '待选线'; } })()
-                      : '';
+                      : (canDiscover ? '支持发现页' : '');
                     return (
                       <Pressable
                         key={x.bookSourceUrl}
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (isDhl || isSdg) setTab('发现');
+                          if (canDiscover) setTab('发现');
                           else openSearchTab(x);
                         }}
                         style={u.sourceListCard}
@@ -641,7 +641,7 @@ export default function Home(p) {
                 }
               }}
               onSources={selected => {
-                const target = selected?.bookSourceUrl ? selected : data.sources.find(item => isDahuilang(item) || isSudugu(item));
+                const target = selected?.bookSourceUrl ? selected : data.sources.find(item => hasDiscovery(item));
                 if (target && isDahuilang(target)) openDhlConsole(target);
                 else if (target) openSearchTab(target);
                 else { setTab('书源'); setSheet('导入'); }
@@ -656,7 +656,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.3</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.4</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -716,7 +716,7 @@ export default function Home(p) {
               </View>
 
               <View style={u.darkGroupCard}>
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.3" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.4" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -912,7 +912,7 @@ export default function Home(p) {
               )}
               {sheet === '关于众阅' && (
                 <View style={u.darkCard}>
-                  <Text style={u.total}>众阅 0.11.3</Text>
+                  <Text style={u.total}>众阅 0.11.4</Text>
                   <Text style={u.darkMuted}>
                     安卓 / iOS / 电脑网页版{'\n\n'}
                     支持大灰狼 5.x 完整 16 键控制台、黑绿极客风书源设置中心、智能书源导入与预览勾选、自动选线、阅读统计与 WebDAV 同步。{'\n\n'}
