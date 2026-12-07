@@ -2,13 +2,13 @@
   "expo": {
     "name": "众阅",
     "slug": "zhongyue-reader",
-    "version": "0.12.2",
+    "version": "0.12.3",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.qidu.reader",
-      "buildNumber": "27"
+      "buildNumber": "28"
     },
     "android": {
       "package": "com.qidu.reader",
@@ -18,7 +18,7 @@
       "blockedPermissions": [
         "android.permission.RECORD_AUDIO"
       ],
-      "versionCode": 27,
+      "versionCode": 28,
       "adaptiveIcon": {
         "foregroundImage": "./assets/brand/zhongyue-slogan-1024.png",
         "backgroundColor": "#FBF5E8"

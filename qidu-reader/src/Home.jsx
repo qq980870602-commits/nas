@@ -260,6 +260,7 @@ export default function Home(p) {
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [sourceGridMode, setSourceGridMode] = useState(true);
   const [dhlConsoleSourceId, setDhlConsoleSourceId] = useState(null);
+  const [strictSearch, setStrictSearch] = useState(true);
 
   const scheme = useColorScheme();
   const appAppearance = {
@@ -308,6 +309,7 @@ export default function Home(p) {
       return;
     }
     if (!isAllSourcesMode && source && source.bookSourceUrl !== sourceId) setSourceId(source.bookSourceUrl);
+    setStrictSearch(true);
     setKeyword(clean);
     const nextHist = [clean, ...searchHistory.filter(x => x !== clean)].slice(0, 15);
     p.updateSettings({searchHistory: nextHist});
@@ -664,7 +666,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.2</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.3</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -728,11 +730,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.2'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.3'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.2" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.3" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -816,23 +818,84 @@ export default function Home(p) {
                 </View>
               )}
 
-              {results.length > 0 && (
+              {results.length > 0 && (() => {
+                const relevantList = results.filter(x => (x._relevance ?? 1) > 0);
+                const irrelevantCount = results.length - relevantList.length;
+                const allIrrelevant = relevantList.length === 0;
+                const displayList = strictSearch ? relevantList : results;
+                return (
                 <View style={{gap: 10}}>
                   <View style={u.rowBetween}>
-                    <Text style={{color: '#2A4A3E', fontSize: 14, fontWeight: '600'}}>找到 {results.length} 本相关书籍</Text>
-                    <Pressable onPress={() => setResults([])}><Text style={{color: '#4B6B5F', fontSize: 13}}>清除结果</Text></Pressable>
+                    <Text style={{color: '#2A4A3E', fontSize: 13, fontWeight: '600', flex: 1}}>
+                      {allIrrelevant
+                        ? `返回 ${results.length} 条，均与关键词不相关`
+                        : strictSearch && irrelevantCount > 0
+                          ? `精准找到 ${relevantList.length} 本（已过滤 ${irrelevantCount} 本不相关推荐）`
+                          : `找到 ${displayList.length} 本相关书籍`}
+                    </Text>
+                    <View style={{flexDirection: 'row', alignItems: 'center', gap: 10}}>
+                      {irrelevantCount > 0 && (
+                        <Pressable
+                          onPress={() => setStrictSearch(v => !v)}
+                          style={[u.miniPill, strictSearch && u.miniPillActive]}
+                        >
+                          <Text style={[u.miniPillText, strictSearch && {color: '#fff'}]}>
+                            {strictSearch ? `显示全部(${results.length})` : `仅看精准(${relevantList.length})`}
+                          </Text>
+                        </Pressable>
+                      )}
+                      <Pressable onPress={() => setResults([])}><Text style={{color: '#4B6B5F', fontSize: 13}}>清除</Text></Pressable>
+                    </View>
                   </View>
-                  {results.map((item, i) => {
+
+                  {allIrrelevant && strictSearch && (
+                    <View style={[u.darkCard, {borderColor: '#D97706'}]}>
+                      <Text style={{color: '#FCD34D', fontSize: 14, fontWeight: '600', lineHeight: 21}}>
+                        ⚠ 当前书源返回的 {results.length} 本书均与「{keyword}」无关
+                      </Text>
+                      <Text style={u.darkMuted}>
+                        这通常说明该站点搜索接口已改版/失效，书源误抓了页面里的“热门随机推荐”。建议切换「🌐 全部书源」或其他书源搜索。
+                      </Text>
+                      <View style={u.rowWrap}>
+                        {data.sources.length > 1 && !isAllSourcesMode && (
+                          <Pressable
+                            onPress={() => {
+                              setSourceId('__ALL__');
+                              doSearch(keyword.trim(), '__ALL__');
+                            }}
+                            style={u.greenBtn}
+                          >
+                            <Text style={u.greenBtnText}>🌐 改用全部书源重搜</Text>
+                          </Pressable>
+                        )}
+                        <Pressable onPress={() => setStrictSearch(false)} style={u.ghostBtn}>
+                          <Text style={u.ghostBtnText}>仍要查看这 {results.length} 条</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
+
+                  {displayList.map((item, i) => {
                     const itemSource = item._source || source;
+                    const shortSourceName = String(itemSource?.bookSourceName || '').replace(/\(vip完全版\)|（vip完全版）/gi, '').trim();
                     return (
                     <View key={(itemSource?.bookSourceUrl || '') + item.url + i} style={u.darkCard}>
-                      <View style={u.rowBetween}>
-                        <Text style={[u.bookTitle, {flex: 1}]} numberOfLines={1}>{item.title}</Text>
-                        {!!itemSource?.bookSourceName && (
-                          <View style={u.miniPill}><Text style={{color: '#A7F3D0', fontSize: 11}}>{itemSource.bookSourceName}</Text></View>
+                      <Text style={u.bookTitle} numberOfLines={2}>{item.title}</Text>
+                      <View style={{flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6}}>
+                        {!!shortSourceName && (
+                          <View style={[u.miniPill, {paddingHorizontal: 8, paddingVertical: 3}]}>
+                            <Text style={{color: '#A7F3D0', fontSize: 11}} numberOfLines={1}>{shortSourceName}</Text>
+                          </View>
                         )}
+                        {item._tier === 'exact' && (
+                          <View style={[u.miniPill, {backgroundColor: '#065F46', borderColor: '#34D399', paddingHorizontal: 7, paddingVertical: 2}]}>
+                            <Text style={{color: '#A7F3D0', fontSize: 10, fontWeight: '700'}}>精准匹配</Text>
+                          </View>
+                        )}
+                        <Text style={[u.bookAuthor, {flexShrink: 1}]} numberOfLines={1}>
+                          {item.author || '未知作者'}{item.latestChapter ? ` · ${item.latestChapter}` : ''}
+                        </Text>
                       </View>
-                      <Text style={u.bookAuthor}>{item.author || '未知作者'}{item.latestChapter ? ` · ${item.latestChapter}` : ''}</Text>
                       {!!item.intro && <Text numberOfLines={2} style={u.darkMuted}>{item.intro}</Text>}
                       <View style={u.rowWrap}>
                         <Pressable onPress={() => { setOnlineDetails({book: item, source: itemSource}); setSheet('作品详情'); }} style={u.ghostBtn}>
@@ -846,7 +909,8 @@ export default function Home(p) {
                     );
                   })}
                 </View>
-              )}
+                );
+              })()}
             </View>
           )}
 

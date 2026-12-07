@@ -3,6 +3,7 @@ import SourceSwitchSheet from './src/SourceSwitchSheet.jsx';
 import AppUpdateSheet from './src/AppUpdateSheet.jsx';
 import {APP_VERSION, APP_VERSION_CODE, checkAppUpdate} from './src/app-update.mjs';
 import {applySourceSwitch} from './src/source-switch.mjs';
+import {cleanAndRankSearchResults} from './src/search-filter.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
@@ -949,18 +950,9 @@ function ReaderApp() {
             failedNames.push(data.sources[i].bookSourceName);
           }
         }
-        const kwLower = targetKeyword.toLowerCase();
-        aggregated.sort((a, b) => {
-          const score = x => {
-            const t = String(x.title || '').toLowerCase();
-            if (t === kwLower) return 100;
-            if (t.includes(kwLower)) return 60;
-            return 10;
-          };
-          return score(b) - score(a);
-        });
-        setResults(aggregated);
-        if (!aggregated.length) {
+        const ranked = cleanAndRankSearchResults(aggregated, targetKeyword);
+        setResults(ranked.all);
+        if (!ranked.all.length) {
           Alert.alert('没有搜索结果', failedNames.length ? `已尝试全部 ${data.sources.length} 个书源，其中 ${failedNames.join('、')} 连接失败或暂不可用。` : '全部书源均未找到相关书籍，可尝试缩短关键词。');
         }
         return;
@@ -968,8 +960,9 @@ function ReaderApp() {
       const targetSource = sourceOverride || source || data.sources[0];
       if (!targetSource) return;
       const found = await search(targetSource, targetKeyword);
-      setResults(found.map(item => ({...item, _source: targetSource})));
-      if (!found.length) Alert.alert('没有搜索结果', '请检查关键词或切换其他书源 / 选“全部书源”再试。');
+      const ranked = cleanAndRankSearchResults(found.map(item => ({...item, _source: targetSource})), targetKeyword);
+      setResults(ranked.all);
+      if (!ranked.all.length) Alert.alert('没有搜索结果', '请检查关键词或切换其他书源 / 选“全部书源”再试。');
     })} addOnline={addOnline} deleteSource={x => {
       setData(d => ({
         ...d,

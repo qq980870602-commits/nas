@@ -1,4 +1,5 @@
 import {metadataPatch} from './book-metadata.mjs';
+import {isNoiseSearchItem, scoreSearchRelevance} from './search-filter.mjs';
 
 const CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9};
 const CN_UNITS = {'十': 10, '百': 100, '千': 1000, '万': 10000};
@@ -129,17 +130,18 @@ export function rankSwitchCandidates(book, candidates = []) {
   const dedup = new Map();
   for (const item of candidates) {
     if (!item?.source?.bookSourceUrl || !item?.book?.url) continue;
+    if (isNoiseSearchItem(item.book)) continue;
     const key = `${item.source.bookSourceUrl}::${item.book.url}`;
     if (dedup.has(key)) continue;
     const candTitle = normBookText(item.book.title);
     const candAuthor = normBookText(item.book.author);
     const isCurrent = item.source.bookSourceUrl === currentSourceUrl && item.book.url === currentBookUrl;
 
-    let score = 0;
-    if (candTitle && targetTitle) {
-      if (candTitle === targetTitle) score += 100;
-      else if (candTitle.includes(targetTitle) || targetTitle.includes(candTitle)) score += 60;
-    }
+    const rel = scoreSearchRelevance(item.book, book?.title || '');
+    // Filter out totally unrelated recommendations when switching source (keep current book if present)
+    if (!isCurrent && targetTitle && rel.score <= 0) continue;
+
+    let score = rel.score;
     if (candAuthor && targetAuthor) {
       if (candAuthor === targetAuthor) score += 40;
       else if (candAuthor.includes(targetAuthor) || targetAuthor.includes(candAuthor)) score += 20;
