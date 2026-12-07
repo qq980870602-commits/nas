@@ -288,3 +288,91 @@ test('支持宽松 JSON 搜索参数、302 直达书籍详情页与小原文学�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('XIU2 通用规则：模板插值 {{$.id}}、ruleBookInfo.init、安全 @js 变换、CSS 简写索引与 replaceRegex', async () => {
+  const {importSources} = await import('../src/rules.mjs');
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/api/search')) {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({data: [{book_id: '777', title: '酷我测试', author_name: '作者丙', category_name: '玄幻', status: '30'}]}));
+    } else if (req.url === '/api/book/777') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({data: {book_id: '777', title: '酷我测试', intro: '简介内容'}}));
+    } else if (req.url === '/api/book/777/chapters') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({data: [{book_id: '777', chapter_id: '10', chapter_title: '第1章 开篇'}]}));
+    } else if (req.url === '/api/book/777/chapters/10') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({data: {content: '第一段正文。\n(本章完)'}}));
+    } else if (req.url.startsWith('/html/search')) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<div class="item" onclick="go(\'/b/9.html\', \'\', \'\')"><span class="t">阅友测试</span><div class="meta"><span>作者丁</span><span>玄幻</span><span>连载</span></div></div>');
+    } else if (req.url === '/b/9.html') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<div id="lbks"><dl><dt>最新</dt><dd><a href="/old">跳过</a></dd><dt>正文卷</dt><dd><a href="/c/1">第1章</a></dd><dd><a href="/c/2">第2章</a></dd></dl></div>');
+    } else if (req.url === '/c/1') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<div class="word_read"><p>正文一</p><p>正文二</p><p>尾标广告</p></div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const [apiSource] = importSources(JSON.stringify([{
+      bookSourceName: '酷我风格API',
+      bookSourceUrl: base,
+      searchUrl: '/api/search?k={{key}}',
+      ruleSearch: {
+        bookList: '$.data',
+        name: '$.title',
+        author: '$.author_name',
+        kind: '{{$.category_name}},{{$.status}}@js:result.replace(/30/,"连载").replace(/50/,"完结")',
+        bookUrl: '/api/book/{{$.book_id}}'
+      },
+      ruleBookInfo: {init: '$.data', name: '$.title', intro: '$.intro', tocUrl: '/api/book/{{$.book_id}}/chapters'},
+      ruleToc: {chapterList: '$.data', chapterName: '$.chapter_title', chapterUrl: '/api/book/{{$.book_id}}/chapters/{{$.chapter_id}}'},
+      ruleContent: {content: '$.data.content', replaceRegex: '##\\(本章完\\)$'}
+    }]));
+    assert.deepEqual(apiSource.warnings, []);
+    const books = await search(apiSource, '酷我');
+    assert.equal(books[0].title, '酷我测试');
+    assert.equal(books[0].category, '玄幻,连载');
+    assert.equal(books[0].url, base + '/api/book/777');
+    const chaps = await catalog(apiSource, books[0]);
+    assert.equal(chaps.length, 1);
+    assert.equal(chaps[0].url, base + '/api/book/777/chapters/10');
+    const body = await chapterText(apiSource, chaps[0]);
+    assert.equal(body, '第一段正文。');
+
+    const [htmlSource] = importSources(JSON.stringify([{
+      bookSourceName: '阅友与XPath风格',
+      bookSourceUrl: base,
+      searchUrl: '/html/search?k={{key}}',
+      ruleSearch: {
+        bookList: '.item',
+        name: '.t@text',
+        author: '.meta span.0@text',
+        kind: '.meta span.1:2@text',
+        bookUrl: "@onclick@js:result.match(/\\('(.*?)', '', ''\\)/)[1]"
+      },
+      ruleToc: {
+        chapterList: '//div[@id="lbks"]/dl/dt[last()]/following-sibling::dd/a',
+        chapterName: 'text',
+        chapterUrl: 'href'
+      },
+      ruleContent: {content: 'class.word_read.0@tag.p.!-1@text'}
+    }]));
+    assert.deepEqual(htmlSource.warnings, []);
+    const hbooks = await search(htmlSource, '阅友');
+    assert.equal(hbooks[0].url, base + '/b/9.html');
+    assert.equal(hbooks[0].author, '作者丁');
+    const hchaps = await catalog(htmlSource, hbooks[0]);
+    assert.deepEqual(hchaps.map(c => c.title), ['第1章', '第2章']);
+    const hbody = await chapterText(htmlSource, hchaps[0]);
+    assert.equal(hbody, '正文一\n\n正文二');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

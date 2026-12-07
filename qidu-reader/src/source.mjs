@@ -1,7 +1,7 @@
 import {parseDocument} from 'htmlparser2';
 import {selectAll} from 'css-select';
 import {textContent, getInnerHTML} from 'domutils';
-import {assertRule, isSupportedXPath, jsonValues, parseSearchRequest} from './rules.mjs';
+import {assertRule, isSupportedTemplateRule, isSupportedXPath, jsonValues, parseSearchRequest, splitSafePostJs} from './rules.mjs';
 import {isDahuilang, dahuilangClient} from './dahuilang.mjs';
 import {isSudugu, isShuhaiGe} from './source-types.mjs';
 import {suduguClient} from './sudugu.mjs';
@@ -130,6 +130,14 @@ function walkDescendants(node, out = []) {
 
 function matchXPathPredicate(nodes, predicate) {
   const p = predicate.trim();
+  if (/\s+or\s+/i.test(p)) {
+    const branches = p.split(/\s+or\s+/i).map(s => s.trim()).filter(Boolean);
+    const hitSet = new Set();
+    for (const b of branches) {
+      for (const n of matchXPathPredicate(nodes, b)) hitSet.add(n);
+    }
+    return nodes.filter(n => hitSet.has(n));
+  }
   if (/^\d+$/.test(p)) {
     const idx = Number(p) - 1;
     return idx >= 0 && idx < nodes.length ? [nodes[idx]] : [];
@@ -190,7 +198,13 @@ function evalXPath(root, rawXPath, list = false) {
     else if (expr[i] === '/') { deep = false; i += 1; }
     let tagStart = i;
     while (i < expr.length && expr[i] !== '/' && expr[i] !== '[') i++;
-    const tag = expr.slice(tagStart, i).trim().toLowerCase();
+    let axis = 'child';
+    let tag = expr.slice(tagStart, i).trim();
+    if (/^following-sibling::/i.test(tag)) {
+      axis = 'following-sibling';
+      tag = tag.slice('following-sibling::'.length);
+    }
+    tag = tag.toLowerCase();
     const predicates = [];
     while (i < expr.length && expr[i] === '[') {
       let depth = 0, quote = null, start = i + 1;
@@ -202,7 +216,7 @@ function evalXPath(root, rawXPath, list = false) {
         else if (ch === ']') { depth--; if (depth === 0) { predicates.push(expr.slice(start, i)); i++; break; } }
       }
     }
-    if (tag) steps.push({deep, tag, predicates});
+    if (tag) steps.push({deep, axis, tag, predicates});
   }
 
   let nodes = [root];
@@ -210,9 +224,19 @@ function evalXPath(root, rawXPath, list = false) {
     const nextNodes = [];
     const seen = new Set();
     for (const parent of nodes) {
-      let candidates = step.deep
-        ? walkDescendants(parent)
-        : (parent.children || []).filter(c => c.type === 'tag');
+      let candidates;
+      if (step.axis === 'following-sibling') {
+        candidates = [];
+        let sib = parent.next;
+        while (sib) {
+          if (sib.type === 'tag') candidates.push(sib);
+          sib = sib.next;
+        }
+      } else {
+        candidates = step.deep
+          ? walkDescendants(parent)
+          : (parent.children || []).filter(c => c.type === 'tag');
+      }
       if (step.tag !== '*') candidates = candidates.filter(n => n.name?.toLowerCase() === step.tag);
       for (const pred of step.predicates) candidates = matchXPathPredicate(candidates, pred);
       for (const hit of candidates) {
@@ -226,88 +250,284 @@ function evalXPath(root, rawXPath, list = false) {
   return nodes.map(node => extract === 'text' ? textContent(node).trim() : (node.attribs?.[extract] ?? ''));
 }
 
-function evalSingleRule(ctx, rawRule, list = false) {
-  if (!rawRule) return [];
-  const regexSplit = rawRule.indexOf('##');
-  const rule = (regexSplit >= 0 ? rawRule.slice(0, regexSplit) : rawRule).trim();
-  const regexExpr = regexSplit >= 0 ? rawRule.slice(regexSplit + 2) : '';
-  if (!rule) return [];
-  assertRule(rule);
+function applySafePostJs(items, jsCode, source) {
+  const code = String(jsCode || '').trim();
+  const origin = (() => { try { return new URL(source?.bookSourceUrl || '').origin; } catch { return ''; } })();
 
-  if ('json' in ctx) {
-    const found = jsonValues(ctx.json, rule.replace(/^@Json:/i, ''));
-    return list ? found : applyRegexParts(found, regexExpr);
-  }
-
-  if (/^@XPath:|^\/\//i.test(rule)) {
-    const found = evalXPath(ctx.html, rule, list);
-    return list ? found : applyRegexParts(found, regexExpr);
-  }
-
-  const trimmedRule = rule.replace(/^@css:/i, '').trim();
-  const DIRECT_FIELDS = new Set(['text', 'html', 'ownText', 'textNodes', 'href', 'src', 'title', 'alt', 'content', 'data-original', 'data-src']);
-  let parts, field;
-  if (trimmedRule.startsWith('@')) {
-    parts = [];
-    field = trimmedRule.slice(1).trim() || 'text';
-  } else if (!list && !trimmedRule.includes('@') && DIRECT_FIELDS.has(trimmedRule)) {
-    parts = [];
-    field = trimmedRule;
-  } else {
-    parts = trimmedRule.split('@');
-    if (list) {
-      field = 'text';
-    } else {
-      const last = parts[parts.length - 1]?.trim() || '';
-      field = parts.length > 1 && !/^(class|id|tag)\./.test(last) ? parts.pop() : 'text';
-    }
-  }
-  let nodes = [ctx.html];
-  for (let selector of parts) {
-    selector = selector.trim();
-    if (!selector) continue;
-    let index;
-    if (/^(class|id|tag)\./.test(selector)) {
-      const match = /^(class|id|tag)\.([\w-]+)(?:\.(-?\d+))?$/.exec(selector);
-      if (!match) throw new Error('暂不支持此阅读专用选择器：' + selector);
-      selector = ({class: '.', id: '#', tag: ''})[match[1]] + match[2];
-      if (match[3] !== undefined) index = Number(match[3]);
-    }
-    nodes = nodes.flatMap(node => {
-      const found = selectAll(selector, node);
-      if (index === undefined) return found;
-      const selected = found.at(index);
-      return selected ? [selected] : [];
+  const matchExec = /^(?:result\s*=\s*)?result\.match\(\/([^/\n]+)\/([gimsuy]*)\)\[(\d+)\]\s*;?$/.exec(code);
+  if (matchExec) {
+    const re = new RegExp(matchExec[1], matchExec[2]);
+    const groupIdx = Number(matchExec[3]);
+    return items.map(v => {
+      const m = re.exec(String(v ?? ''));
+      return m ? (m[groupIdx] ?? '') : '';
     });
   }
-  if (list) return nodes.map(html => ({html}));
-  const extracted = nodes.map(node => {
-    if (field === 'text') return textContent(node).trim();
-    if (field === 'ownText') return ownText(node);
-    if (field === 'textNodes') return textNodes(node);
-    if (field === 'html') return getInnerHTML(node);
-    return node.attribs?.[field] ?? '';
-  });
-  return applyRegexParts(extracted, regexExpr);
+
+  if (/^(?:result\s*=\s*)?result(?:\.replace\(\/(?:\\\/|[^/\n])+\/[gimsuy]*\s*,\s*(?:'[^']*'|"[^"]*")\))+\s*;?$/.test(code)) {
+    const ops = [];
+    const stepRe = /\.replace\(\/((?:\\\/|[^/\n])+)\/([gimsuy]*)\s*,\s*(?:'([^']*)'|"([^"]*)")\)/g;
+    let m;
+    while ((m = stepRe.exec(code)) !== null) {
+      ops.push({re: new RegExp(m[1], m[2]), rep: m[3] !== undefined ? m[3] : (m[4] ?? '')});
+    }
+    return items.map(v => ops.reduce((acc, op) => acc.replace(op.re, op.rep), String(v ?? '')));
+  }
+
+  if (/^(?:result\s*=\s*)?book\.origin\s*\+\s*result\s*;?(?:\s*result\s*;?)?$/.test(code)) {
+    return items.map(v => {
+      const s = String(v ?? '');
+      if (!s || /^https?:\/\//i.test(s) || !origin) return s;
+      return origin + (s.startsWith('/') ? s : '/' + s);
+    });
+  }
+
+  const prefixConcat = /^(?:result\s*=\s*)?['"](https?:\/\/[^'"]+)['"]\s*\+\s*result(?:\s*\+\s*['"]([^'"]*)['"])?\s*;?$/.exec(code);
+  if (prefixConcat) {
+    const pre = prefixConcat[1], suf = prefixConcat[2] || '';
+    return items.map(v => (v ? pre + String(v) + suf : ''));
+  }
+
+  return items;
 }
 
-function values(ctx, rule, list = false) {
+function applyLegadoSlice(found, spec) {
+  if (!spec || !found.length) return found;
+  const clean = spec.trim();
+  const isExclude = clean.startsWith('!');
+  const body = isExclude ? clean.slice(1) : clean;
+  const len = found.length;
+  const normIdx = n => (n < 0 ? len + n : n);
+
+  // Slice syntax: start:end (supports reverse like -1:0)
+  if (body.includes(':')) {
+    const [rawA, rawB] = body.split(':');
+    let a = rawA === '' ? 0 : normIdx(Number(rawA));
+    let b = rawB === '' ? len - 1 : normIdx(Number(rawB));
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return found;
+    a = Math.max(0, Math.min(len - 1, a));
+    b = Math.max(0, Math.min(len - 1, b));
+    const indices = [];
+    if (a <= b) {
+      for (let i = a; i <= b; i++) indices.push(i);
+    } else {
+      for (let i = a; i >= b; i--) indices.push(i);
+    }
+    if (isExclude) {
+      const skip = new Set(indices);
+      return found.filter((_, idx) => !skip.has(idx));
+    }
+    return indices.map(i => found[i]).filter(Boolean);
+  }
+
+  const idx = normIdx(Number(body));
+  if (!Number.isFinite(idx)) return found;
+  if (isExclude) return found.filter((_, i) => i !== idx);
+  return idx >= 0 && idx < len ? [found[idx]] : [];
+}
+
+function parseLegadoSelector(rawSelector) {
+  let sel = rawSelector.trim();
+  let sliceSpec = '';
+
+  // Bracket slice: tag.a[-1:0] or .item[0:5]
+  const bracketMatch = /^([\s\S]+?)\[(!?-?\d*(?::-?\d*)?)\]$/.exec(sel);
+  if (bracketMatch) {
+    sel = bracketMatch[1].trim();
+    sliceSpec = bracketMatch[2];
+  } else {
+    // Exclamation index without dot: tr!0 or tr!-1
+    const bangMatch = /^([\s\S]+?)(!-?\d+(?::-?\d*)?)$/.exec(sel);
+    if (bangMatch && !bangMatch[1].endsWith('.')) {
+      sel = bangMatch[1].trim();
+      sliceSpec = bangMatch[2];
+    } else {
+      // Dot suffix index/slice/exclude: class.x.0, tag.p.!-1, a.0, .face-info span.1:3, p.-1
+      const dotMatch = /^([\s\S]+?)\.(!?-?\d+(?::-?\d*)?)$/.exec(sel);
+      if (dotMatch) {
+        sel = dotMatch[1].trim();
+        sliceSpec = dotMatch[2];
+      }
+    }
+  }
+
+  if (/^(class|id|tag)\./.test(sel)) {
+    const match = /^(class|id|tag)\.([\w-]+)$/.exec(sel);
+    if (!match) throw new Error('暂不支持此阅读专用选择器：' + rawSelector);
+    sel = ({class: '.', id: '#', tag: ''})[match[1]] + match[2];
+  }
+  return {css: sel, sliceSpec};
+}
+
+function evalTemplateRule(ctx, rawRule, source) {
+  const safePost = splitSafePostJs(rawRule);
+  const core = safePost ? safePost.baseRule : rawRule;
+  const regexSplit = core.indexOf('##');
+  const tmpl = (regexSplit >= 0 ? core.slice(0, regexSplit) : core).trim();
+  const regexExpr = regexSplit >= 0 ? core.slice(regexSplit + 2) : '';
+
+  const rendered = tmpl.replace(/\{\{([\s\S]*?)\}\}/g, (_, expr) => {
+    const inner = expr.trim();
+    if (inner.startsWith('@@')) {
+      return String(values(ctx, inner.slice(2).trim(), false, source)[0] ?? '');
+    }
+    if (inner.startsWith('$') && 'json' in ctx) {
+      return String(jsonValues(ctx.json, inner)[0] ?? '');
+    }
+    if (inner === 'baseUrl') return String(source?.bookSourceUrl || '');
+    return '';
+  });
+  let out = [rendered];
+  if (regexExpr) out = applyRegexParts(out, regexExpr);
+  if (safePost) out = applySafePostJs(out, safePost.jsCode, source);
+  return out;
+}
+
+function evalSingleRule(ctx, rawRule, list = false, source = null) {
+  if (!rawRule) return [];
+  const safePost = splitSafePostJs(rawRule);
+  const ruleWithoutJs = safePost ? safePost.baseRule : rawRule;
+
+  if (!list && isSupportedTemplateRule(ruleWithoutJs)) {
+    return evalTemplateRule(ctx, rawRule, source);
+  }
+
+  const regexSplit = ruleWithoutJs.indexOf('##');
+  const rule = (regexSplit >= 0 ? ruleWithoutJs.slice(0, regexSplit) : ruleWithoutJs).trim();
+  const regexExpr = regexSplit >= 0 ? ruleWithoutJs.slice(regexSplit + 2) : '';
   if (!rule) return [];
   assertRule(rule);
-  if (rule.includes('||')) {
+
+  let result;
+  if ('json' in ctx) {
+    const found = jsonValues(ctx.json, rule.replace(/^@Json:/i, ''));
+    result = list ? found : applyRegexParts(found, regexExpr);
+  } else if (/^@XPath:|^\/\//i.test(rule)) {
+    const found = evalXPath(ctx.html, rule, list);
+    result = list ? found : applyRegexParts(found, regexExpr);
+  } else {
+    const trimmedRule = rule.replace(/^@css:/i, '').trim();
+    const DIRECT_FIELDS = new Set(['text', 'html', 'ownText', 'textNodes', 'href', 'src', 'title', 'alt', 'content', 'onclick', 'data-original', 'data-src']);
+    let parts, field;
+    if (trimmedRule.startsWith('@')) {
+      parts = [];
+      field = trimmedRule.slice(1).trim() || 'text';
+    } else if (!list && !trimmedRule.includes('@') && DIRECT_FIELDS.has(trimmedRule)) {
+      parts = [];
+      field = trimmedRule;
+    } else {
+      parts = trimmedRule.split('@');
+      if (list) {
+        field = 'text';
+      } else {
+        const last = parts[parts.length - 1]?.trim() || '';
+        const looksLikeSelector = /^(class|id|tag)\.|[.#\[\s>:]/.test(last);
+        field = parts.length > 1 && !looksLikeSelector ? parts.pop() : 'text';
+      }
+    }
+    let nodes = [ctx.html];
+    for (const rawPart of parts) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const {css, sliceSpec} = parseLegadoSelector(part);
+      nodes = nodes.flatMap(node => {
+        const found = selectAll(css, node);
+        return sliceSpec ? applyLegadoSlice(found, sliceSpec) : found;
+      });
+    }
+    if (list) return nodes.map(html => ({html}));
+    const extracted = nodes.map(node => {
+      if (field === 'text') return textContent(node).trim();
+      if (field === 'ownText') return ownText(node);
+      if (field === 'textNodes') return textNodes(node);
+      if (field === 'html') return getInnerHTML(node);
+      return node.attribs?.[field] ?? '';
+    });
+    result = applyRegexParts(extracted, regexExpr);
+  }
+
+  if (!list && safePost) {
+    result = applySafePostJs(result, safePost.jsCode, source);
+  }
+  return result;
+}
+
+function values(ctx, rule, list = false, source = null) {
+  if (!rule) return [];
+  assertRule(rule);
+  if (!isSupportedTemplateRule(rule) && rule.includes('||')) {
     for (const branch of rule.split('||').map(x => x.trim()).filter(Boolean)) {
-      const found = values(ctx, branch, list);
+      const found = values(ctx, branch, list, source);
       if (found.length && (list || found.some(v => String(v ?? '').trim()))) return found;
     }
     return [];
   }
-  if (rule.includes('&&')) {
-    return rule.split('&&').map(x => x.trim()).filter(Boolean).flatMap(branch => evalSingleRule(ctx, branch, list));
+  if (!isSupportedTemplateRule(rule) && rule.includes('&&')) {
+    return rule.split('&&').map(x => x.trim()).filter(Boolean).flatMap(branch => evalSingleRule(ctx, branch, list, source));
   }
-  return evalSingleRule(ctx, rule, list);
+  return evalSingleRule(ctx, rule, list, source);
 }
 
-const first = (ctx, rule) => String(values(ctx, rule)[0] ?? '');
+const first = (ctx, rule, source = null) => String(values(ctx, rule, false, source)[0] ?? '');
+const safeFirst = (ctx, rule, source = null) => {
+  if (!rule) return '';
+  try { return first(ctx, rule, source); } catch { return ''; }
+};
+
+function stripUrlOptions(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  const m = /^([\s\S]+?),\s*(\{[\s\S]*\})\s*$/.exec(s);
+  if (!m) return {url: s, webView: false};
+  return {url: m[1].trim(), webView: /webView['"]?\s*:\s*true/i.test(m[2])};
+}
+
+function applyInitContext(ctx, initRule, source) {
+  if (!initRule || typeof initRule !== 'string' || !initRule.trim()) return ctx;
+  try {
+    if ('json' in ctx) {
+      const sub = values(ctx, initRule, false, source)[0];
+      if (sub && typeof sub === 'object') return {json: sub, finalUrl: ctx.finalUrl};
+    } else if ('html' in ctx) {
+      const sub = values(ctx, initRule, true, source)[0];
+      if (sub?.html) return {html: sub.html, finalUrl: ctx.finalUrl};
+    }
+  } catch {}
+  return ctx;
+}
+
+function applyContentReplaceRegex(text, replaceRegex, chapterTitle = '') {
+  if (!replaceRegex || typeof replaceRegex !== 'string') return text;
+  let out = String(text || '');
+  const safeTitle = String(chapterTitle || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const rawLine of replaceRegex.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+    const cleaned = rawLine.replace(/\{\{book\.durChapterTitle\}\}/g, safeTitle);
+    if (!cleaned.includes('##')) continue;
+    const parts = cleaned.replace(/^##/, '').split('##');
+    const pattern = parts[0];
+    if (!pattern || /\{\{/.test(pattern)) continue;
+    const replacement = parts[1] ?? '';
+    try {
+      out = out.replace(new RegExp(pattern, 'gm'), replacement);
+    } catch {}
+  }
+  return out;
+}
+
+async function decodeResponseBody(response, source) {
+  const contentType = String(response.headers?.get?.('content-type') || '');
+  const rawBuf = await response.arrayBuffer();
+  const bytes = new Uint8Array(rawBuf);
+  const headAscii = Array.from(bytes.slice(0, 1024), b => (b < 128 ? String.fromCharCode(b) : ' ')).join('');
+  const isGbk = /charset\s*=\s*['"]?(?:gbk|gb2312|gb18030)/i.test(contentType)
+    || /charset\s*=\s*['"]?(?:gbk|gb2312|gb18030)/i.test(headAscii)
+    || /['"]?charset['"]?\s*:\s*['"](?:gbk|gb2312|gb18030)['"]/i.test(String(source?.searchUrl || ''));
+  if (isGbk) {
+    for (const enc of ['gb18030', 'gbk']) {
+      try { return new TextDecoder(enc).decode(bytes); } catch {}
+    }
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
 
 async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body} = {}) {
   if (!/^https?:\/\//.test(url)) throw new Error('仅支持 HTTP/HTTPS 地址');
@@ -324,7 +544,7 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) throw new Error('请求失败 HTTP ' + response.status);
-    const parsed = context(await response.text());
+    const parsed = context(await decodeResponseBody(response, source));
     parsed.finalUrl = response.url || url;
     return parsed;
   } finally {
@@ -332,15 +552,16 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
   }
 }
 
-function rows(ctx, rule) {
+function rows(ctx, rule, source = null) {
   return 'json' in ctx
-    ? values(ctx, rule).flatMap(value => Array.isArray(value) ? value : [value]).map(json => ({json}))
-    : values(ctx, rule, true);
+    ? values(ctx, rule, false, source).flatMap(value => Array.isArray(value) ? value : [value]).map(json => ({json}))
+    : values(ctx, rule, true, source);
 }
 
 function absolute(value, base) {
-  if (!value) throw new Error('书源没有解析出链接');
-  return new URL(value, base).href;
+  const {url: cleaned} = stripUrlOptions(value);
+  if (!cleaned) throw new Error('书源没有解析出链接');
+  return new URL(cleaned, base).href;
 }
 
 function sameOrigin(nextUrl, baseUrl) {
@@ -353,11 +574,20 @@ export async function bookInfo(source, book) {
   if (isDahuilang(source)) return dahuilangClient.bookInfo(source, book);
   const url = book.url || book.originUrl;
   if (!url || !source.ruleBookInfo) return book;
-  const ctx = await load(url, source), r = source.ruleBookInfo, details = {...book};
+  const rawCtx = await load(url, source), r = source.ruleBookInfo, details = {...book};
+  const ctx = applyInitContext(rawCtx, r.init, source);
   for (const [key, rule] of Object.entries({title: r.name, author: r.author, intro: r.intro, coverUrl: r.coverUrl, category: r.kind, wordCount: r.wordCount, latestChapter: r.lastChapter})) {
     if (rule) {
-      const value = first(ctx, rule);
-      if (value) details[key] = key === 'coverUrl' ? absolute(value, url) : value;
+      const value = safeFirst(ctx, rule, source);
+      if (value) {
+        if (key === 'coverUrl') {
+          try { details[key] = absolute(value, url); } catch {}
+        } else if (key === 'intro' && /<(?:p|br|div)\b/i.test(value)) {
+          details[key] = htmlToPlainParagraphs(value);
+        } else {
+          details[key] = value;
+        }
+      }
     }
   }
   return {...details, infoFetchedAt: Date.now()};
@@ -384,42 +614,43 @@ export async function search(source, keyword) {
   const fallbackAuthorRule = source.ruleExplore?.author || '';
   const list = [];
   const seen = new Set();
-  for (const item of rows(ctx, r.bookList)) {
-    const title = first(item, r.name);
-    const rawUrl = first(item, r.bookUrl);
+  for (const item of rows(ctx, r.bookList, source)) {
+    const title = first(item, r.name, source);
+    const rawUrl = first(item, r.bookUrl, source);
     if (!title || !rawUrl) continue;
     let url;
     try { url = absolute(rawUrl, baseUrl); } catch { continue; }
     if (seen.has(url)) continue;
     seen.add(url);
-    let author = r.author ? first(item, r.author) : '';
+    let author = safeFirst(item, r.author, source);
     if (!author && 'html' in item) {
-      author = first(item, 'div.btm@ownText') || (fallbackAuthorRule ? first(item, fallbackAuthorRule) : '');
+      author = safeFirst(item, 'div.btm@ownText', source) || safeFirst(item, fallbackAuthorRule, source);
     }
     list.push({
       title,
       author,
-      intro: r.intro ? first(item, r.intro) : '',
-      category: r.kind ? first(item, r.kind) : '',
-      wordCount: r.wordCount ? first(item, r.wordCount) : '',
-      latestChapter: r.lastChapter ? first(item, r.lastChapter) : '',
-      coverUrl: r.coverUrl ? (() => { try { return absolute(first(item, r.coverUrl), baseUrl); } catch { return ''; } })() : '',
+      intro: safeFirst(item, r.intro, source),
+      category: safeFirst(item, r.kind, source),
+      wordCount: safeFirst(item, r.wordCount, source),
+      latestChapter: safeFirst(item, r.lastChapter, source),
+      coverUrl: r.coverUrl ? (() => { try { return absolute(safeFirst(item, r.coverUrl, source), baseUrl); } catch { return ''; } })() : '',
       url
     });
   }
   // Some novel sites redirect exact-title searches straight to the book detail page (302)
   if (!list.length && ctx.finalUrl && ctx.finalUrl !== req.url && source.ruleBookInfo?.name) {
     const info = source.ruleBookInfo;
-    const directTitle = first(ctx, info.name);
+    const infoCtx = applyInitContext(ctx, info.init, source);
+    const directTitle = safeFirst(infoCtx, info.name, source);
     if (directTitle) {
       list.push({
         title: directTitle,
-        author: info.author ? first(ctx, info.author) : '',
-        intro: info.intro ? first(ctx, info.intro) : '',
-        category: info.kind ? first(ctx, info.kind) : '',
-        wordCount: info.wordCount ? first(ctx, info.wordCount) : '',
-        latestChapter: info.lastChapter ? first(ctx, info.lastChapter) : '',
-        coverUrl: info.coverUrl ? (() => { try { return absolute(first(ctx, info.coverUrl), ctx.finalUrl); } catch { return ''; } })() : '',
+        author: safeFirst(infoCtx, info.author, source),
+        intro: safeFirst(infoCtx, info.intro, source),
+        category: safeFirst(infoCtx, info.kind, source),
+        wordCount: safeFirst(infoCtx, info.wordCount, source),
+        latestChapter: safeFirst(infoCtx, info.lastChapter, source),
+        coverUrl: info.coverUrl ? (() => { try { return absolute(safeFirst(infoCtx, info.coverUrl, source), ctx.finalUrl); } catch { return ''; } })() : '',
         url: ctx.finalUrl
       });
     }
@@ -432,7 +663,9 @@ export async function catalog(source, book) {
   if (isDahuilang(source)) return dahuilangClient.catalog(source, book);
   let url = book.url;
   if (source.ruleBookInfo?.tocUrl) {
-    const tocLink = first(await load(url, source), source.ruleBookInfo.tocUrl);
+    const rawInfoCtx = await load(url, source);
+    const infoCtx = applyInitContext(rawInfoCtx, source.ruleBookInfo.init, source);
+    const tocLink = first(infoCtx, source.ruleBookInfo.tocUrl, source);
     if (tocLink) url = absolute(tocLink, url);
   }
   const r = source.ruleToc;
@@ -461,18 +694,20 @@ export async function catalog(source, book) {
         throw err;
       }
     }
-    for (const item of rows(ctx, r.chapterList)) {
-      const title = first(item, r.chapterName);
-      const rawHref = first(item, r.chapterUrl);
+    for (const item of rows(ctx, r.chapterList, source)) {
+      const title = first(item, r.chapterName, source);
+      const rawHref = first(item, r.chapterUrl, source);
       if (!title || !rawHref) continue;
-      const chapterUrl = absolute(rawHref, pageUrl);
+      const {url: cleanHref, webView} = stripUrlOptions(rawHref);
+      if (!cleanHref) continue;
+      const chapterUrl = absolute(cleanHref, pageUrl);
       if (seenChapters.has(chapterUrl)) continue;
       seenChapters.add(chapterUrl);
-      chapters.push({title, url: chapterUrl});
+      chapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
     }
 
     if (!r.nextTocUrl) break;
-    const rawNext = first(ctx, r.nextTocUrl).trim();
+    const rawNext = safeFirst(ctx, r.nextTocUrl, source).trim();
     if (!rawNext || rawNext === '#') break;
     let nextUrl;
     try { nextUrl = absolute(rawNext, pageUrl); } catch { break; }
@@ -493,10 +728,12 @@ export async function chapterText(source, chapter) {
 
   const chunks = [];
   const seenPages = new Set();
-  let pageUrl = chapter.url;
+  const initialStripped = stripUrlOptions(chapter.url);
+  let pageUrl = initialStripped.url;
+  const forceWebView = !!(chapter.webView || initialStripped.webView);
   const maxPages = 30;
   let origin = '';
-  try { origin = new URL(chapter.url).origin; } catch {}
+  try { origin = new URL(pageUrl).origin; } catch {}
   const waitSelector = extractCssSelectorForWait(r.content);
 
   while (pageUrl) {
@@ -507,19 +744,19 @@ export async function chapterText(source, chapter) {
 
     let ctx = null;
     let part = '';
-    const preferDynamic = origin && dynamicContentOrigins.has(origin) && hasDynamicHtmlRenderer();
+    const preferDynamic = (forceWebView || (origin && dynamicContentOrigins.has(origin))) && hasDynamicHtmlRenderer();
 
     if (preferDynamic) {
       const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
       if (renderedHtml) {
         ctx = context(renderedHtml);
-        part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
       }
     }
 
     if (!part) {
       ctx = await load(pageUrl, source);
-      part = values(ctx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
     }
 
     // Fallback to real native WebView rendering when static HTML returns an empty JS skeleton (e.g. book.washai.net)
@@ -527,7 +764,7 @@ export async function chapterText(source, chapter) {
       const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
       if (renderedHtml) {
         const dynamicCtx = context(renderedHtml);
-        const dynamicPart = values(dynamicCtx, r.content).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        const dynamicPart = values(dynamicCtx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
         if (dynamicPart) {
           ctx = dynamicCtx;
           part = dynamicPart;
@@ -539,30 +776,35 @@ export async function chapterText(source, chapter) {
     if (part) chunks.push(part);
 
     if (!r.nextContentUrl) break;
-    const rawNext = first(ctx, r.nextContentUrl).trim();
+    const rawNext = safeFirst(ctx, r.nextContentUrl, source).trim();
     if (!rawNext || rawNext === '#') break;
+    const {url: cleanNext} = stripUrlOptions(rawNext);
+    if (!cleanNext || cleanNext === '#') break;
     let nextUrl;
-    try { nextUrl = absolute(rawNext, pageUrl); } catch { break; }
-    if (!sameOrigin(nextUrl, chapter.url)) throw new Error('正文分页链接超出当前站点范围');
+    try { nextUrl = absolute(cleanNext, pageUrl); } catch { break; }
+    if (!sameOrigin(nextUrl, initialStripped.url)) throw new Error('正文分页链接超出当前站点范围');
     if (nextUrl === pageUrl || seenPages.has(nextUrl)) throw new Error('正文分页出现循环链接');
     pageUrl = nextUrl;
   }
 
-  const content = chunks
+  let content = chunks
     .map(chunk => /<(?:p|br|div)\b/i.test(chunk) ? htmlToPlainParagraphs(chunk) : chunk)
     .join('\n\n')
     .trim();
+  if (r.replaceRegex) {
+    content = applyContentReplaceRegex(content, r.replaceRegex, chapter.title).trim();
+  }
   if (!content) throw new Error('正文为空，请检查书源规则');
   return content;
 }
 
-function mapBookCards(ctx, rule, baseUrl) {
+function mapBookCards(ctx, rule, baseUrl, source = null) {
   if (!rule?.bookList || !rule.name || !rule.bookUrl) throw new Error('缺少列表、书名或书籍链接规则');
   const seen = new Set();
   const list = [];
-  for (const item of rows(ctx, rule.bookList)) {
-    const title = first(item, rule.name);
-    const rawUrl = first(item, rule.bookUrl);
+  for (const item of rows(ctx, rule.bookList, source)) {
+    const title = first(item, rule.name, source);
+    const rawUrl = first(item, rule.bookUrl, source);
     if (!title || !rawUrl) continue;
     let url;
     try { url = absolute(rawUrl, baseUrl); } catch { continue; }
@@ -570,12 +812,12 @@ function mapBookCards(ctx, rule, baseUrl) {
     seen.add(url);
     list.push({
       title,
-      author: rule.author ? first(item, rule.author) : '',
-      intro: rule.intro ? first(item, rule.intro) : '',
-      category: rule.kind ? first(item, rule.kind) : '',
-      wordCount: rule.wordCount ? first(item, rule.wordCount) : '',
-      latestChapter: rule.lastChapter ? first(item, rule.lastChapter) : '',
-      coverUrl: rule.coverUrl ? (() => { try { return absolute(first(item, rule.coverUrl), baseUrl); } catch { return ''; } })() : '',
+      author: safeFirst(item, rule.author, source),
+      intro: safeFirst(item, rule.intro, source),
+      category: safeFirst(item, rule.kind, source),
+      wordCount: safeFirst(item, rule.wordCount, source),
+      latestChapter: safeFirst(item, rule.lastChapter, source),
+      coverUrl: rule.coverUrl ? (() => { try { return absolute(safeFirst(item, rule.coverUrl, source), baseUrl); } catch { return ''; } })() : '',
       url
     });
   }
@@ -597,7 +839,7 @@ export async function discover(source, entry, page = 1) {
   const targetUrl = /^https?:\/\//.test(rawUrl) ? rawUrl : absolute(rawUrl, source.bookSourceUrl);
   const ctx = await load(targetUrl, source);
   const rule = source.ruleExplore?.bookList ? source.ruleExplore : source.ruleSearch;
-  return mapBookCards(ctx, rule, targetUrl);
+  return mapBookCards(ctx, rule, targetUrl, source);
 }
 
 export async function chapterData(source, chapter) {

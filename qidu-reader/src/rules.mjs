@@ -4,21 +4,56 @@ import {isDahuilang} from './dahuilang.mjs';
 export function isSupportedXPath(raw = '') {
   const cleaned = String(raw || '').replace(/^@XPath:/i, '').trim();
   if (!cleaned.startsWith('/')) return false;
-  // Reject complex XPath axes or unsupported functions
-  if (/::|\b(?:ancestor|descendant|following|preceding|parent|count|position|substring|concat|starts-with)\b/.test(cleaned)) {
+  // Allow following-sibling:: axis; reject complex axes or unsupported functions
+  if (/(?<!following-sibling)::|\b(?:ancestor|descendant|preceding|parent|count|position|substring|concat|starts-with)\b/.test(cleaned)) {
     return false;
   }
-  return /^\/\/?[\w*.-]+(?:\[[^\]]+\])*(?:\/\/?[\w*.-]+(?:\[[^\]]+\])*)*(?:\/(?:@[\w:-]+|text\(\)))?$/.test(cleaned);
+  return /^\/\/?(?:following-sibling::)?[\w*.-]+(?:\[[^\]]+\])*(?:\/\/?(?:following-sibling::)?[\w*.-]+(?:\[[^\]]+\])*)*(?:\/(?:@[\w:-]+|text\(\)))?$/.test(cleaned);
+}
+
+export function splitSafePostJs(raw = '') {
+  const text = String(raw || '');
+  const idx = text.indexOf('@js:');
+  if (idx < 0) return null;
+  const baseRule = text.slice(0, idx).trim();
+  const jsCode = text.slice(idx + 4).trim();
+  // Safely recognize only simple pure-transform patterns (never eval arbitrary JS)
+  const isMatchExtract = /^(?:result\s*=\s*)?result\.match\(\/[^/\n]+\/[gimsuy]*\)\[\d+\]\s*;?$/.test(jsCode);
+  const isReplaceChain = /^(?:result\s*=\s*)?result(?:\.replace\(\/(?:\\\/|[^/\n])+\/[gimsuy]*\s*,\s*(?:'[^']*'|"[^"]*")\))+\s*;?$/.test(jsCode);
+  const isOriginConcat = /^(?:result\s*=\s*)?book\.origin\s*\+\s*result\s*;?(?:\s*result\s*;?)?$/.test(jsCode);
+  const isPrefixConcat = /^(?:result\s*=\s*)?['"]https?:\/\/[^'"]+['"]\s*\+\s*result(?:\s*\+\s*['"][^'"]*['"])?\s*;?$/.test(jsCode);
+  if (isMatchExtract || isReplaceChain || isOriginConcat || isPrefixConcat) {
+    return {baseRule, jsCode};
+  }
+  return null;
+}
+
+export function isSupportedTemplateRule(raw = '') {
+  const text = String(raw || '').trim();
+  if (!text.includes('{{')) return false;
+  if (/<js>|java\./i.test(text)) return false;
+  const postJs = splitSafePostJs(text);
+  const core = postJs ? postJs.baseRule : text;
+  if (/@js:/i.test(core)) return false;
+  const tokens = [...core.matchAll(/\{\{([\s\S]*?)\}\}/g)];
+  if (!tokens.length) return false;
+  return tokens.every(m => {
+    const inner = m[1].trim();
+    return /^\$[\w.\[\]*-]+$/.test(inner) || /^@@[\s\S]+$/.test(inner) || /^(?:key|page|baseUrl)$/.test(inner);
+  });
 }
 
 // Reject unsupported dynamic/complex XPath rules instead of silently returning the wrong book.
 export function assertRule(rule = '') {
   const text = String(rule || '');
-  if (/@js:|<js>|java\.|\{\{/.test(text)) {
+  const safePost = splitSafePostJs(text);
+  const checkTarget = safePost ? safePost.baseRule : text;
+  if (isSupportedTemplateRule(checkTarget)) return;
+  if (/@js:|<js>|java\.|\{\{/.test(checkTarget)) {
     throw new Error('此书源包含尚未兼容的 JS 或动态模板规则');
   }
-  if (/^@XPath:|^\/\//i.test(text.trim())) {
-    const core = text.split('##')[0].trim();
+  if (/^@XPath:|^\/\//i.test(checkTarget.trim())) {
+    const core = checkTarget.split('##')[0].trim();
     for (const branch of core.split(/\|\||&&/).map(x => x.trim()).filter(Boolean)) {
       if (/^@XPath:|^\/\//i.test(branch) && !isSupportedXPath(branch)) {
         throw new Error('此书源包含尚未兼容的复杂 XPath 规则');
@@ -41,9 +76,26 @@ function normalizeSourceItem(s) {
   }
   if (isSudugu(s) || isDahuilang(s)) return {...s, warnings: []};
   const warnings = [];
-  for (const group of ['ruleSearch', 'ruleBookInfo', 'ruleToc', 'ruleContent']) {
-    for (const rule of Object.values(s[group] ?? {})) {
-      if (typeof rule === 'string') {
+  const rawBlob = JSON.stringify({
+    searchUrl: s.searchUrl,
+    ruleSearch: s.ruleSearch,
+    ruleBookInfo: s.ruleBookInfo,
+    ruleToc: s.ruleToc,
+    ruleContent: s.ruleContent
+  });
+  if (/Just a moment|人机验证|startBrowserAwait/i.test(rawBlob) || /人机/.test(s.bookSourceGroup || '')) {
+    warnings.push('此书源需要网页人机验证，暂不支持');
+  }
+  const coreFields = {
+    ruleSearch: ['bookList', 'name', 'bookUrl'],
+    ruleBookInfo: ['tocUrl'],
+    ruleToc: ['chapterList', 'chapterName', 'chapterUrl'],
+    ruleContent: ['content']
+  };
+  for (const [group, keys] of Object.entries(coreFields)) {
+    for (const key of keys) {
+      const rule = s[group]?.[key];
+      if (typeof rule === 'string' && rule.trim()) {
         try { assertRule(rule); } catch (e) { warnings.push(e.message); }
       }
     }
@@ -58,7 +110,6 @@ function normalizeSourceItem(s) {
   }
   if (s.jsLib) warnings.push('包含共享 JS 库，当前版本尚未执行');
   if (s.loginUrl || s.loginUi) warnings.push('此书源需要登录，当前版本未实现登录');
-  if (s.enabledCookieJar) warnings.push('此书源依赖 Cookie，当前版本未实现 Cookie 管理');
   return {...s, warnings: [...new Set(warnings)]};
 }
 
