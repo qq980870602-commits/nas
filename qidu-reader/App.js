@@ -1,5 +1,7 @@
 import ChapterDrawer from './src/ChapterDrawer.jsx';
 import SourceSwitchSheet from './src/SourceSwitchSheet.jsx';
+import AppUpdateSheet from './src/AppUpdateSheet.jsx';
+import {APP_VERSION, APP_VERSION_CODE, checkAppUpdate} from './src/app-update.mjs';
 import {applySourceSwitch} from './src/source-switch.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
@@ -80,9 +82,39 @@ function ReaderApp() {
   const systemScheme=useColorScheme();
   const [voices,setVoices]=useState([]),[startupVisible,setStartupVisible]=useState(false);
   useEffect(()=>{if(!ready||!data.settings.startupEnabled||!data.settings.startupImage)return;setStartupVisible(true);const timer=setTimeout(()=>setStartupVisible(false),1800);return()=>clearTimeout(timer);},[ready]);
+  useEffect(() => {
+    if (!ready || autoCheckedRef.current) return;
+    if (dataRef.current.settings?.autoCheckUpdate === false) return;
+    autoCheckedRef.current = true;
+    const timer = setTimeout(() => {
+      checkAppUpdate({
+        currentVersion: APP_VERSION,
+        currentVersionCode: APP_VERSION_CODE,
+        mirrorPrefix: dataRef.current.settings?.updateMirrorPrefix || ''
+      }).then(res => {
+        if (!res?.hasUpdate) return;
+        setAvailableUpdate(res);
+        if (dataRef.current.settings?.ignoredUpdateVersion === res.version) return;
+        Alert.alert(
+          `发现新版本 v${res.version}`,
+          (res.notes ? res.notes.slice(0, 140) : '有新的版本可用，包含最新修复与优化。') +
+            (Platform.OS === 'ios' ? '\n\n可一键复制轻松签/全能签软件源或在 Safari 下载更新。' : '\n\n可在应用内直接下载并安装更新。'),
+          [
+            {text: '稍后', style: 'cancel'},
+            {text: '忽略此版', onPress: () => updateSettings({ignoredUpdateVersion: res.version})},
+            {text: '立即更新', onPress: () => setUpdateSheetOpen(true)}
+          ]
+        );
+      }).catch(() => {});
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [ready]);
   useEffect(()=>{Speech.getAvailableVoicesAsync().then(items=>setVoices(items.filter(x=>/^zh|^cmn|^yue/i.test(x.language)))).catch(()=>{});},[]);
   const [detailTarget, setDetailTarget] = useState(null);
   const [switchTarget, setSwitchTarget] = useState(null);
+  const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState(null);
+  const autoCheckedRef = useRef(false);
   const [annotationIndex,setAnnotationIndex]=useState(0);
   const [bookId, setBookId] = useState(null),
     [panel, setPanel] = useState(null),
@@ -744,6 +776,15 @@ function ReaderApp() {
   const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · {(settings.fonts||[]).length} 个自定义字体</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>updateSettings({font:(settings.fonts||[]).find(f=>f.name===name)||null})}/><Choice items={[[1,'＋ 导入 TTF / OTF']]} onChange={()=>run(()=>pick('font'))}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})})}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>移除只取消字体列表引用，不影响书架。</Text></View>;
   const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;
   const settingView=renderSettings('主题'),speechSettings=renderSettings('朗读');
+  const updateSheet = (
+    <AppUpdateSheet
+      visible={updateSheetOpen}
+      initialInfo={availableUpdate}
+      settings={settings}
+      onUpdateSettings={updateSettings}
+      onClose={() => setUpdateSheetOpen(false)}
+    />
+  );
   const switchSheet = (
     <SourceSwitchSheet
       visible={!!switchTarget}
@@ -870,14 +911,14 @@ function ReaderApp() {
     />}
     <Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
-              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}</AppearanceProvider>;
+              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
   }
   const updateDahuilangConfig = (selected, config) => setData(d => ({
     ...d,
     sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
     books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
   }));
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {
       text: '移除',
@@ -946,7 +987,7 @@ function ReaderApp() {
       });
       setBookId(b.id);
 
-    }} />{detailSheet}{switchSheet}</AppearanceProvider>;
+    }} />{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
 }
 const s = StyleSheet.create({
   root: {

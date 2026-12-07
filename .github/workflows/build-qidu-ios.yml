@@ -29,9 +29,12 @@ jobs:
           EXPO_NO_TELEMETRY: '1'
           QIDU_SKIP_NPM_CI: '1'
         run: bash scripts/build-ios-unsigned.sh
+      - name: Read app version
+        id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
-          name: Zhongyue-v0.11.5-unsigned-IPA
+          name: Zhongyue-v${{ steps.ver.outputs.version }}-unsigned-IPA
           path: qidu-reader/artifacts/Qidu-unsigned.ipa
           if-no-files-found: error
 
@@ -64,8 +67,87 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew :app:assembleRelease -x lint -x test --no-daemon --max-workers 2 -PreactNativeArchitectures=arm64-v8a,x86_64
+      - name: Read app version
+        id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
-          name: Zhongyue-v0.11.5-Android-APK
+          name: Zhongyue-v${{ steps.ver.outputs.version }}-Android-APK
           path: qidu-reader/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+  release:
+    needs: [build, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: qidu-reader/package-lock.json
+      - name: Read version metadata
+        id: meta
+        working-directory: qidu-reader
+        run: |
+          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$(node -p "require('./app.json').expo.android.versionCode")" >> "$GITHUB_OUTPUT"
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Zhongyue-v${{ steps.meta.outputs.version }}-Android-APK
+          path: release-stage/apk
+      - name: Download built IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: Zhongyue-v${{ steps.meta.outputs.version }}-unsigned-IPA
+          path: release-stage/ipa
+      - name: Export web bundle for PC auto-update
+        working-directory: qidu-reader
+        env:
+          EXPO_NO_TELEMETRY: '1'
+        run: |
+          npm ci
+          npx --no-install expo export --platform web --output-dir ../release-stage/web
+          cd ../release-stage/web
+          zip -rq "../Zhongyue-v${{ steps.meta.outputs.version }}-web.zip" .
+      - name: Prepare release assets & manifests
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p release-dist
+          APK_SRC=$(find release-stage/apk -name "*.apk" | head -n 1)
+          IPA_SRC=$(find release-stage/ipa -name "*.ipa" | head -n 1)
+          cp "$APK_SRC" "release-dist/Zhongyue-v${VER}-android.apk"
+          cp "$IPA_SRC" "release-dist/Zhongyue-v${VER}-unsigned.ipa"
+          cp "release-stage/Zhongyue-v${VER}-web.zip" "release-dist/Zhongyue-v${VER}-web.zip"
+          cp "qidu-reader/assets/brand/zhongyue-slogan-1024.png" "release-dist/zhongyue-icon.png"
+          node qidu-reader/scripts/generate-release-manifests.mjs \
+            --root qidu-reader \
+            --repo "${{ github.repository }}" \
+            --version "$VER" \
+            --versionCode "${{ steps.meta.outputs.versionCode }}" \
+            --notesFile qidu-reader/RELEASE_NOTES.md \
+            --apk "release-dist/Zhongyue-v${VER}-android.apk" \
+            --ipa "release-dist/Zhongyue-v${VER}-unsigned.ipa" \
+            --webZip "release-dist/Zhongyue-v${VER}-web.zip" \
+            --outDir release-dist
+          ls -lh release-dist
+      - name: Publish GitHub Release (Latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="qidu-v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --clobber
+            gh release edit "$TAG" --title "众阅 v${VER}" --notes-file qidu-reader/RELEASE_NOTES.md --latest
+          else
+            gh release create "$TAG" release-dist/* \
+              --target "${{ github.sha }}" \
+              --title "众阅 v${VER}" \
+              --notes-file qidu-reader/RELEASE_NOTES.md \
+              --latest
+          fi
