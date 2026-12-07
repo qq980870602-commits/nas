@@ -165,7 +165,10 @@ function ReaderApp() {
   const [shelfRefreshing,setShelfRefreshing]=useState(false);
   const [shelfNote,setShelfNote]=useState('');
   const [chapterLoadError,setChapterLoadError]=useState('');
+  const [endPrompt,setEndPrompt]=useState(null);
   const autoHealMap=useRef(new Map());
+  const endCheckBusyRef=useRef(false);
+  const lastEndCheckRef=useRef({bookId:null,at:0});
 
   const resolveBookSource = item => {
     if (!item?.source) return null;
@@ -609,6 +612,7 @@ function ReaderApp() {
     setToolbarVisible(settings.readerStyle!=='极简');lastParagraph.current=0;
     setCatalogNote('');
     setChapterLoadError('');
+    setEndPrompt(null);
     updateBook(b.id, {
       lastRead: Date.now(),index:b.index,progress:b.progress||0,newChaptersCount:0
     });
@@ -623,22 +627,69 @@ function ReaderApp() {
       throw e;
     }
   };
+  const triggerEndOfBookCheck = (current, {force = false} = {}) => {
+    if (!current || endCheckBusyRef.current) return;
+    const directReturn = (dataRef.current.settings?.endChapterAction || '追更卡片') === '返回书架';
+    if (!current.source) {
+      if (directReturn) {
+        setEndPrompt(null);
+        setBookId(null);
+      } else {
+        setEndPrompt({bookId: current.id, status: 'finished', message: '本地书籍已全部读完。'});
+      }
+      return;
+    }
+    const recentlyChecked = !force
+      && lastEndCheckRef.current.bookId === current.id
+      && Date.now() - lastEndCheckRef.current.at < 20000;
+    if (recentlyChecked) {
+      if (directReturn) {
+        setEndPrompt(null);
+        setBookId(null);
+      } else {
+        setEndPrompt({bookId: current.id, status: 'latest', message: '暂未发现新章节，可返回书架或换源看看其他站点是否已更新。'});
+      }
+      return;
+    }
+    endCheckBusyRef.current = true;
+    if (!directReturn) {
+      setEndPrompt({bookId: current.id, status: 'checking', message: '正在检查最新章节…'});
+    }
+    refreshBookCatalog(current.id, {silent: true}).then(res => {
+      lastEndCheckRef.current = {bookId: current.id, at: Date.now()};
+      if (res.added > 0) {
+        setEndPrompt(null);
+        updateBook(current.id, {index: current.index + 1, progress: 0, lastRead: Date.now(), newChaptersCount: 0});
+      } else if (directReturn) {
+        setEndPrompt(null);
+        setBookId(null);
+      } else {
+        setEndPrompt({bookId: current.id, status: 'latest', message: '暂未发现更新章节，可返回书架或换源看看其他站点是否已更新。'});
+      }
+    }).catch(e => {
+      lastEndCheckRef.current = {bookId: current.id, at: Date.now()};
+      if (directReturn) {
+        setEndPrompt(null);
+        setBookId(null);
+      } else {
+        setEndPrompt({bookId: current.id, status: 'error', message: `检查更新失败：${e?.message || String(e)}`});
+      }
+    }).finally(() => {
+      endCheckBusyRef.current = false;
+    });
+  };
+
   const goChapter = index => {
     const current=dataRef.current.books.find(item=>item.id===bookId);
     if(!current)return;
     if(index>=current.chapters.length){
-      if(current.source){
-        refreshBookCatalog(current.id).then(res=>{
-          if(res.added>0){
-            updateBook(current.id,{index:current.index+1,progress:0,lastRead:Date.now(),newChaptersCount:0});
-          } else {
-            Alert.alert('已是最新章','暂未发现更新章节，可稍后下拉书架或在目录中再次刷新。');
-          }
-        }).catch(e=>Alert.alert('检查更新失败',e.message||String(e)));
-      }
+      // Never stack duplicate alerts or concurrent requests when swiping past the last page
+      if (endPrompt || endCheckBusyRef.current) return;
+      triggerEndOfBookCheck(current);
       return;
     }
     if(index<0)return;
+    setEndPrompt(null);
     setChapterLoadError('');
     updateBook(current.id,{index,progress:index < current.index ? .999 : 0,lastRead:Date.now(),newChaptersCount:0});
     setPanel(null);lastParagraph.current=0;
@@ -870,6 +921,68 @@ function ReaderApp() {
           </View>
         </View>
       )}
+      {!!endPrompt && endPrompt.bookId === book.id && (
+        <View style={s.endOverlay}>
+          <TouchableOpacity activeOpacity={1} style={StyleSheet.absoluteFill} onPress={() => endPrompt.status !== 'checking' && setEndPrompt(null)} />
+          <View style={s.endSheet}>
+            <View style={{flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10}}>
+              <Text style={s.endTitle}>
+                {endPrompt.status === 'checking'
+                  ? '↻ 正在检查最新章节…'
+                  : endPrompt.status === 'finished'
+                    ? '✓ 全书已读完'
+                    : endPrompt.status === 'error'
+                      ? '⚠ 暂无法检查更新'
+                      : '✓ 已读到最新章'}
+              </Text>
+              {endPrompt.status !== 'checking' && (
+                <TouchableOpacity onPress={() => setEndPrompt(null)} style={s.endClosePill}>
+                  <Text style={{color: '#CBD5D0', fontSize: 12}}>留在本章</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <Text style={s.endMeta} numberOfLines={2}>
+              《{book.title}》 · {chapter?.title || `第 ${book.index + 1} 章`}（共 {book.chapters.length} 章）
+            </Text>
+            <Text style={s.endDesc}>{endPrompt.message}</Text>
+            <View style={s.endBtnRow}>
+              <TouchableOpacity
+                onPress={() => { setEndPrompt(null); setBookId(null); }}
+                style={s.endPrimaryBtn}
+              >
+                <Text style={s.endPrimaryText}>返回书架</Text>
+              </TouchableOpacity>
+              {!!book.source && endPrompt.status !== 'checking' && (
+                <TouchableOpacity
+                  onPress={() => { setEndPrompt(null); setSwitchTarget(book); }}
+                  style={s.endGhostBtn}
+                >
+                  <Text style={s.endGhostText}>⇄ 换源查更新</Text>
+                </TouchableOpacity>
+              )}
+              {!!book.source && endPrompt.status !== 'checking' && (
+                <TouchableOpacity
+                  onPress={() => triggerEndOfBookCheck(book, {force: true})}
+                  style={s.endGhostBtn}
+                >
+                  <Text style={s.endGhostText}>↻ 再查更新</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            {endPrompt.status !== 'checking' && (
+              <TouchableOpacity
+                onPress={() => {
+                  updateSettings({endChapterAction: '返回书架'});
+                  setEndPrompt(null);
+                  setBookId(null);
+                }}
+              >
+                <Text style={s.endTip}>下次末章翻完直接返回书架（点击立即切换并回书架 ›）</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
     </View>
     {toolbarVisible && (
       <GlassSurface style={s.readerBottomCard} prominent>
@@ -910,9 +1023,19 @@ function ReaderApp() {
       onClose={()=>setPanel(null)}
       onSelect={goChapter}
     />}
-    <Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
+    {panel==='段落批注'&&<ParagraphNotes
+      visible={panel==='段落批注'}
+      book={book}
+      chapter={chapter}
+      index={annotationIndex}
+      busy={busy}
+      onClose={()=>setPanel(null)}
+      onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})}
+      onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}
+    />}
+    <Modal visible={!!panel&&panel!=='目录'&&panel!=='段落批注'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface><ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
-              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
+              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView></SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
   }
   const updateDahuilangConfig = (selected, config) => setData(d => ({
     ...d,
@@ -1241,6 +1364,78 @@ const s = StyleSheet.create({
     padding: 20,
     borderBottomWidth: 1,
     borderColor: '#E6EBE1'
+  },
+  endOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(10,14,12,0.52)',
+    justifyContent: 'flex-end',
+    padding: 14,
+    paddingBottom: 24,
+    zIndex: 40
+  },
+  endSheet: {
+    backgroundColor: 'rgba(24,30,27,0.97)',
+    borderRadius: 24,
+    padding: 20,
+    gap: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)'
+  },
+  endTitle: {
+    color: '#F3F4F6',
+    fontSize: 18,
+    fontWeight: '700'
+  },
+  endClosePill: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.09)'
+  },
+  endMeta: {
+    color: '#A7F3D0',
+    fontSize: 13,
+    lineHeight: 19
+  },
+  endDesc: {
+    color: '#9CA3AF',
+    fontSize: 13,
+    lineHeight: 20
+  },
+  endBtnRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 2
+  },
+  endPrimaryBtn: {
+    backgroundColor: '#199A6E',
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: 16
+  },
+  endPrimaryText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700'
+  },
+  endGhostBtn: {
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)'
+  },
+  endGhostText: {
+    color: '#E5E7EB',
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  endTip: {
+    color: '#6EE7B7',
+    fontSize: 12,
+    marginTop: 2
   }
 });
 export default function App() {
