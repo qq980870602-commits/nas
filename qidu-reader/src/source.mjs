@@ -181,8 +181,8 @@ function evalXPath(root, rawXPath, list = false) {
   let expr = rawXPath.replace(/^@XPath:/i, '').trim();
   if (!isSupportedXPath(expr)) throw new Error('此书源包含尚未兼容的复杂 XPath 规则');
   let extract = 'text';
-  const attrTail = /\/@([\w:-]+)$/.exec(expr);
-  if (attrTail) {
+  const attrTail = /(?:\/)?@([\w:-]+)$/.exec(expr);
+  if (attrTail && !expr.slice(attrTail.index).includes(']')) {
     extract = attrTail[1];
     expr = expr.slice(0, attrTail.index);
   } else if (expr.endsWith('/text()')) {
@@ -203,6 +203,9 @@ function evalXPath(root, rawXPath, list = false) {
     if (/^following-sibling::/i.test(tag)) {
       axis = 'following-sibling';
       tag = tag.slice('following-sibling::'.length);
+    } else if (/^following::/i.test(tag)) {
+      axis = 'following';
+      tag = tag.slice('following::'.length);
     }
     tag = tag.toLowerCase();
     const predicates = [];
@@ -232,6 +235,20 @@ function evalXPath(root, rawXPath, list = false) {
           if (sib.type === 'tag') candidates.push(sib);
           sib = sib.next;
         }
+      } else if (step.axis === 'following') {
+        candidates = [];
+        let cur = parent;
+        while (cur) {
+          let sib = cur.next;
+          while (sib) {
+            if (sib.type === 'tag') {
+              candidates.push(sib);
+              walkDescendants(sib, candidates);
+            }
+            sib = sib.next;
+          }
+          cur = cur.parent;
+        }
       } else {
         candidates = step.deep
           ? walkDescendants(parent)
@@ -247,7 +264,13 @@ function evalXPath(root, rawXPath, list = false) {
   }
 
   if (list) return nodes.map(html => ({html}));
-  return nodes.map(node => extract === 'text' ? textContent(node).trim() : (node.attribs?.[extract] ?? ''));
+  return nodes.map(node => {
+    if (extract === 'text') return textContent(node).trim();
+    if (extract === 'ownText') return ownText(node);
+    if (extract === 'textNodes') return textNodes(node);
+    if (extract === 'html') return getInnerHTML(node);
+    return node.attribs?.[extract] ?? '';
+  });
 }
 
 function applySafePostJs(items, jsCode, source) {
@@ -543,7 +566,14 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     const headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36', ...baseHeaders, ...extraHeaders};
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
-    if (!response.ok) throw new Error('请求失败 HTTP ' + response.status);
+    if (!response.ok) {
+      let snippet = '';
+      try { snippet = (await response.text()).slice(0, 1200); } catch {}
+      if ((response.status === 403 || response.status === 503) && /Just a moment|challenges\.cloudflare|cf-challenge|turnstile/i.test(snippet)) {
+        throw new Error(`该站点触发了 Cloudflare 人机验证（HTTP ${response.status}），当前无法直接抓取，请切换其他免验证书源`);
+      }
+      throw new Error('请求失败 HTTP ' + response.status);
+    }
     const parsed = context(await decodeResponseBody(response, source));
     parsed.finalUrl = response.url || url;
     return parsed;

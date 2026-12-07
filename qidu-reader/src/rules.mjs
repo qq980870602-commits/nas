@@ -4,11 +4,11 @@ import {isDahuilang} from './dahuilang.mjs';
 export function isSupportedXPath(raw = '') {
   const cleaned = String(raw || '').replace(/^@XPath:/i, '').trim();
   if (!cleaned.startsWith('/')) return false;
-  // Allow following-sibling:: axis; reject complex axes or unsupported functions
-  if (/(?<!following-sibling)::|\b(?:ancestor|descendant|preceding|parent|count|position|substring|concat|starts-with)\b/.test(cleaned)) {
+  // Allow following-sibling:: and following:: axes; reject other complex axes or unsupported functions
+  if (/(?<!following-sibling|following)::|\b(?:ancestor|descendant|preceding|parent|count|position|substring|concat|starts-with)\b/.test(cleaned)) {
     return false;
   }
-  return /^\/\/?(?:following-sibling::)?[\w*.-]+(?:\[[^\]]+\])*(?:\/\/?(?:following-sibling::)?[\w*.-]+(?:\[[^\]]+\])*)*(?:\/(?:@[\w:-]+|text\(\)))?$/.test(cleaned);
+  return /^\/\/?(?:(?:following-sibling|following)::)?[\w*.-]+(?:\[[^\]]+\])*(?:\/\/?(?:(?:following-sibling|following)::)?[\w*.-]+(?:\[[^\]]+\])*)*(?:(?:\/)?@[\w:-]+|\/text\(\))?$/.test(cleaned);
 }
 
 export function splitSafePostJs(raw = '') {

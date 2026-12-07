@@ -376,3 +376,66 @@ test('XIU2 通用规则：模板插值 {{$.id}}、ruleBookInfo.init、安全 @js
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('美阅书屋风格：XPath 末尾直拼 @text/@href/@src、following:: 轴与 Cloudflare 403 清晰提示', async () => {
+  const {importSources} = await import('../src/rules.mjs');
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/cf')) {
+      res.writeHead(403, {'Content-Type': 'text/html; charset=utf-8'});
+      res.end('<html><head><title>Just a moment...</title></head><body>challenges.cloudflare.com</body></html>');
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url.startsWith('/search')) {
+      res.end('<main><article><h3><a href="/book/1">国民律师</a></h3><a href="/author/1">青衫</a><img src="/c.jpg"/></article></main>');
+    } else if (req.url === '/book/1') {
+      res.end('<h1>国民律师</h1><article><p>简介文本</p></article><section><h2>最新章节</h2><a href="/read/999">跳过最新</a></section><section><h2>全部章节</h2><div><a href="/read/1">第1章 开庭</a><a href="/read/2">第2章 辩护</a></div></section>');
+    } else if (req.url === '/read/1') {
+      res.end('<h1>第1章 开庭</h1><article><p>第一段正文。</p><p>第二段正文。</p></article>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const [meiSource] = importSources(JSON.stringify([{
+      bookSourceName: '美阅书屋',
+      bookSourceUrl: base,
+      searchUrl: base + '/search?searchkey={{key}}',
+      ruleSearch: {
+        bookList: '//main//article',
+        name: '//h3/a@text',
+        bookUrl: '//h3/a@href',
+        author: "//a[contains(@href,'/author/')]@text",
+        coverUrl: '//img@src'
+      },
+      ruleBookInfo: {name: '//h1@text', intro: '//article/p@text'},
+      ruleToc: {
+        chapterList: "//h2[contains(text(),'全部章节')]/following::a[contains(@href,'/read/')]",
+        chapterName: 'text',
+        chapterUrl: '@href'
+      },
+      ruleContent: {content: '//article/p@text'}
+    }]));
+    assert.deepEqual(meiSource.warnings, []);
+    const books = await search(meiSource, '国民律师');
+    assert.equal(books.length, 1);
+    assert.equal(books[0].title, '国民律师');
+    assert.equal(books[0].author, '青衫');
+    assert.equal(books[0].coverUrl, base + '/c.jpg');
+
+    const chaps = await catalog(meiSource, books[0]);
+    assert.deepEqual(chaps.map(c => c.title), ['第1章 开庭', '第2章 辩护']);
+
+    const body = await chapterText(meiSource, chaps[0]);
+    assert.equal(body, '第一段正文。\n\n第二段正文。');
+
+    await assert.rejects(
+      () => search({...meiSource, searchUrl: base + '/cf?q={{key}}'}, '国民律师'),
+      /Cloudflare 人机验证/
+    );
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
