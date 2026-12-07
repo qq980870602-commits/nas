@@ -9,6 +9,7 @@ import * as Battery from 'expo-battery';
 import {bubbleCounts} from './paragraphs.mjs';
 import {readerParagraphs} from './text-processing.mjs';
 import {readerDocument} from './reader-document.mjs';
+import {resolveBrightnessOverride,resolveBrightnessRestore} from './reading-policy.mjs';
 export default forwardRef(function ReaderView({book,chapter,settings,onProgress,onChapter,onExit,onMenu,onParagraph,onBubble,controlsActive=true,volumeActive=true},ref){
  const view=useRef(null),callbacks=useRef({}),readyRef=useRef(false);callbacks.current={onProgress,onChapter,onExit,onMenu,onParagraph,onBubble};const [assets,setAssets]=useState(null),[error,setError]=useState('');
  useEffect(()=>{let active=true;setAssets(null);setError('');const read=async(uri,type)=>{if(!uri)return null;if(Platform.OS==='web')return uri;const ext=uri.split('.').pop().toLowerCase();const mime=type==='font'?(ext==='otf'?'font/otf':'font/ttf'):(ext==='png'?'image/png':ext==='webp'?'image/webp':'image/jpeg');return 'data:'+mime+';base64,'+await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64});};Promise.all([read(settings.font?.uri,'font'),read(settings.image,'image')]).then(([fontData,imageData])=>{if(active)setAssets({fontData,imageData});}).catch(e=>{if(active){setAssets({});setError(e.message);Alert.alert('图片或字体读取失败',e.message);}});return()=>{active=false;};},[settings.font?.uri,settings.image]);
@@ -22,7 +23,42 @@ export default forwardRef(function ReaderView({book,chapter,settings,onProgress,
  useImperativeHandle(ref,()=>({turn:direction=>command({type:'turn',direction}),highlight:(index,offset,length)=>command({type:'highlight',index,offset,length}),clearHighlight:()=>command({type:'clearHighlight'})}));
  const receive=message=>{try{const data=typeof message==='string'?JSON.parse(message):message;if(data.type==='ready'){readyRef.current=true;setError('');}if(data.type==='progress'&&chapterRef.current?.loaded&&(data.bookIndex===undefined||data.bookIndex===chapterRef.current?.bookIndex))callbacks.current.onProgress?.(Math.max(0,Math.min(.999,data.progress||0)));if(data.type==='chapter'&&(data.bookIndex===undefined||data.bookIndex===chapterRef.current?.bookIndex))callbacks.current.onChapter?.(data.direction);if(data.type==='exit')callbacks.current.onExit?.();if(data.type==='menu')callbacks.current.onMenu?.();if(data.type==='paragraph')callbacks.current.onParagraph?.(data.index);if(data.type==='bubble'&&Number.isInteger(data.index)&&data.index>=0)callbacks.current.onBubble?.(data.index);if(data.type==='error'){setError(String(data.message||'阅读脚本未能初始化'));}}catch{}};
  useEffect(()=>{if(Platform.OS!=='web')return;const fn=e=>{if(e.source===view.current?.contentWindow&&e.data?.qiduReader)receive(e.data);};window.addEventListener('message',fn);return()=>window.removeEventListener('message',fn);},[]);
- useEffect(()=>{if(Platform.OS==='web'||!controlsActive)return;let alive=true,original=null;Brightness.getBrightnessAsync().then(value=>{original=value;if(alive&&settings.brightness!==null&&settings.brightness!==undefined)Brightness.setBrightnessAsync(settings.brightness).catch(()=>{});}).catch(()=>{});const sub=AppState.addEventListener('change',state=>{if(original!==null)Brightness.setBrightnessAsync(state==='active'&&settings.brightness!==null?settings.brightness:original).catch(()=>{});});if(settings.keepAwake)Awake.activateKeepAwakeAsync('qidu-reader').catch(()=>{});return()=>{alive=false;sub.remove();if(original!==null)Brightness.setBrightnessAsync(original).catch(()=>{});Awake.deactivateKeepAwake('qidu-reader').catch(()=>{});};},[controlsActive,settings.brightness,settings.keepAwake]);
+ useEffect(()=>{
+  if(Platform.OS==='web'||!controlsActive||!settings.keepAwake)return;
+  Awake.activateKeepAwakeAsync('qidu-reader').catch(()=>{});
+  return()=>{Awake.deactivateKeepAwake('qidu-reader').catch(()=>{});};
+ },[controlsActive,settings.keepAwake]);
+ useEffect(()=>{
+  if(Platform.OS==='web'||!controlsActive)return;
+  const targetBrightness=resolveBrightnessOverride(settings.brightness);
+  // Follow system brightness by default: never read or touch OS brightness APIs.
+  if(targetBrightness===null)return;
+  let alive=true,original=null,didModify=false;
+  const restoreNow=()=>{
+    const action=resolveBrightnessRestore(Platform.OS,original,didModify);
+    if(action.type==='restoreSystem'){
+      Brightness.restoreSystemBrightnessAsync?.().catch(()=>{});
+    }else if(action.type==='set'){
+      Brightness.setBrightnessAsync(action.value).catch(()=>{});
+    }
+    didModify=false;
+  };
+  Brightness.getBrightnessAsync().then(value=>{
+    if(!alive)return;
+    if(typeof value==='number'&&Number.isFinite(value)&&value>0.01&&value<=1)original=value;
+    didModify=true;
+    Brightness.setBrightnessAsync(targetBrightness).catch(()=>{});
+  }).catch(()=>{});
+  const sub=AppState.addEventListener('change',state=>{
+    if(state==='active'){
+      didModify=true;
+      Brightness.setBrightnessAsync(targetBrightness).catch(()=>{});
+    }else{
+      restoreNow();
+    }
+  });
+  return()=>{alive=false;sub.remove();restoreNow();};
+ },[controlsActive,settings.brightness]);
  useEffect(()=>{if(Platform.OS==='web'||!settings.volumeKeys||!controlsActive||!volumeActive)return;let active=true,listener=null,last=null,originalVolume=null,ignoreUntil=0;VolumeManager.getVolume().then(result=>{if(!active)return;originalVolume=result.volume;last=Math.max(.05,Math.min(.95,result.volume));ignoreUntil=Date.now()+400;VolumeManager.showNativeVolumeUI({enabled:false});VolumeManager.setVolume(last,{showUI:false});listener=VolumeManager.addVolumeListener(event=>{if(!active||AppState.currentState!=='active'||Date.now()<ignoreUntil||event.volume===last)return;const direction=event.volume>last?-1:1;ignoreUntil=Date.now()+160;command({type:'turn',direction});VolumeManager.setVolume(last,{showUI:false});});}).catch(e=>Alert.alert('音量键翻页不可用',e.message));return()=>{active=false;listener?.remove();VolumeManager.showNativeVolumeUI({enabled:true}).catch(()=>{});if(originalVolume!==null)VolumeManager.setVolume(originalVolume,{showUI:false}).catch(()=>{});};},[settings.volumeKeys,controlsActive,volumeActive]);
  useEffect(()=>{if(document)command({type:'bubbles',bubbles:countsRef.current});},[countsKey,document]);
  useEffect(()=>{if(Platform.OS==='web')return;let active=true;const update=level=>{if(!active)return;batteryRef.current=level>=0?level:null;command({type:'status',batteryLevel:batteryRef.current});};Battery.getBatteryLevelAsync().then(update).catch(()=>{});const listener=Battery.addBatteryLevelListener(event=>update(event.batteryLevel));return()=>{active=false;listener.remove();};},[]);
