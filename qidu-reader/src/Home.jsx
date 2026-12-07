@@ -270,7 +270,8 @@ export default function Home(p) {
       : {})
   };
 
-  const source = data.sources.find(x => x.bookSourceUrl === sourceId) || data.sources[0];
+  const isAllSourcesMode = sourceId === '__ALL__';
+  const source = isAllSourcesMode ? null : (data.sources.find(x => x.bookSourceUrl === sourceId) || data.sources[0]);
   const dhlConsoleSource = data.sources.find(x => x.bookSourceUrl === dhlConsoleSourceId) || null;
   const groups = ['全部', ...new Set(data.sources.map(x => x.bookSourceGroup || '未分组'))];
   const cacheCount = data.books.filter(b => b.source).reduce((n, b) => n + b.chapters.filter(c => c.content).length, 0);
@@ -300,17 +301,17 @@ export default function Home(p) {
   const runSearchWithHistory = kw => {
     const clean = (kw !== undefined ? kw : keyword).trim();
     if (!clean) return;
-    if (!source) {
+    if (!data.sources.length) {
       Alert.alert('请先导入书源', '导入书源后即可搜索小说');
       setTab('书源');
       setSheet('导入');
       return;
     }
-    if (source.bookSourceUrl !== sourceId) setSourceId(source.bookSourceUrl);
+    if (!isAllSourcesMode && source && source.bookSourceUrl !== sourceId) setSourceId(source.bookSourceUrl);
     setKeyword(clean);
     const nextHist = [clean, ...searchHistory.filter(x => x !== clean)].slice(0, 15);
     p.updateSettings({searchHistory: nextHist});
-    doSearch(clean, source);
+    doSearch(clean, isAllSourcesMode ? '__ALL__' : source);
   };
 
   const removeHistoryItem = item => {
@@ -656,7 +657,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.4</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.11.5</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -716,7 +717,7 @@ export default function Home(p) {
               </View>
 
               <View style={u.darkGroupCard}>
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.4" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.11.5" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -750,8 +751,18 @@ export default function Home(p) {
 
               {data.sources.length > 0 && (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 8}}>
+                  {data.sources.length > 1 && (
+                    <Pressable
+                      onPress={() => { setSourceId('__ALL__'); setResults([]); }}
+                      style={[u.sourceChipPill, isAllSourcesMode && u.sourceChipPillActive]}
+                    >
+                      <Text style={[u.sourceChipPillText, isAllSourcesMode && {color: '#fff', fontWeight: '700'}]}>
+                        🌐 全部书源
+                      </Text>
+                    </Pressable>
+                  )}
                   {data.sources.map(item => {
-                    const active = source?.bookSourceUrl === item.bookSourceUrl;
+                    const active = !isAllSourcesMode && source?.bookSourceUrl === item.bookSourceUrl;
                     return (
                       <Pressable
                         key={item.bookSourceUrl}
@@ -796,21 +807,29 @@ export default function Home(p) {
                     <Text style={{color: '#2A4A3E', fontSize: 14, fontWeight: '600'}}>找到 {results.length} 本相关书籍</Text>
                     <Pressable onPress={() => setResults([])}><Text style={{color: '#4B6B5F', fontSize: 13}}>清除结果</Text></Pressable>
                   </View>
-                  {results.map((item, i) => (
-                    <View key={item.url + i} style={u.darkCard}>
-                      <Text style={u.bookTitle}>{item.title}</Text>
-                      <Text style={u.bookAuthor}>{item.author || '未知作者'}</Text>
+                  {results.map((item, i) => {
+                    const itemSource = item._source || source;
+                    return (
+                    <View key={(itemSource?.bookSourceUrl || '') + item.url + i} style={u.darkCard}>
+                      <View style={u.rowBetween}>
+                        <Text style={[u.bookTitle, {flex: 1}]} numberOfLines={1}>{item.title}</Text>
+                        {!!itemSource?.bookSourceName && (
+                          <View style={u.miniPill}><Text style={{color: '#A7F3D0', fontSize: 11}}>{itemSource.bookSourceName}</Text></View>
+                        )}
+                      </View>
+                      <Text style={u.bookAuthor}>{item.author || '未知作者'}{item.latestChapter ? ` · ${item.latestChapter}` : ''}</Text>
                       {!!item.intro && <Text numberOfLines={2} style={u.darkMuted}>{item.intro}</Text>}
                       <View style={u.rowWrap}>
-                        <Pressable onPress={() => { setOnlineDetails({book: item, source}); setSheet('作品详情'); }} style={u.ghostBtn}>
+                        <Pressable onPress={() => { setOnlineDetails({book: item, source: itemSource}); setSheet('作品详情'); }} style={u.ghostBtn}>
                           <Text style={u.ghostBtnText}>作品详情</Text>
                         </Pressable>
-                        <Pressable disabled={busy} onPress={() => addOnline(item, source)} style={u.greenBtn}>
+                        <Pressable disabled={busy} onPress={() => addOnline(item, itemSource)} style={u.greenBtn}>
                           <Text style={u.greenBtnText}>加入书架并阅读</Text>
                         </Pressable>
                       </View>
                     </View>
-                  ))}
+                    );
+                  })}
                 </View>
               )}
             </View>

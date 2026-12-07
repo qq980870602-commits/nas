@@ -240,3 +240,51 @@ test('小原文学网风格：id.newlist@tag.a 链式目录、@title/href、@htm
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('支持宽松 JSON 搜索参数、302 直达书籍详情页与小原文学网无误报搜索警告', async () => {
+  const {importSources} = await import('../src/rules.mjs');
+  const [imported] = importSources(JSON.stringify([{
+    bookSourceName: '小原文学网测试',
+    bookSourceUrl: 'https://www.min-yuan.com',
+    searchUrl: `@js:\nvar U = 'https://www.min-yuan.com';\nvar options = { method: 'POST', body: 'searchkey=' + java.encodeURI(key) };\nU + '/search/,' + JSON.stringify(options)`,
+    ruleSearch: {bookList: '.item', name: 'a@title', bookUrl: 'a@href'}
+  }]));
+  assert.equal(imported.warnings.some(w => w.includes('当前无法搜索')), false);
+
+  const looseReq = parseSearchRequest({
+    bookSourceUrl: 'https://example.test',
+    searchUrl: `/s.php,{method: 'POST', body: 'q={{key}}',}`
+  }, '神宠');
+  assert.equal(looseReq.url, 'https://example.test/s.php');
+  assert.equal(looseReq.method, 'POST');
+  assert.equal(looseReq.body, 'q=%E7%A5%9E%E5%AE%A0');
+
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/search')) {
+      res.writeHead(302, {Location: '/book/999/'});
+      res.end();
+    } else if (req.url === '/book/999/') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<h1>神宠供应商</h1><span class="au">作者乙</span><div class="desc">精准直达简介</div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const source = {
+      bookSourceUrl: base,
+      searchUrl: '/search?q={{key}}',
+      ruleSearch: {bookList: '.never-exists', name: 'a@text', bookUrl: 'a@href'},
+      ruleBookInfo: {name: 'h1@text', author: '.au@text', intro: '.desc@text'}
+    };
+    const books = await search(source, '神宠供应商');
+    assert.equal(books.length, 1);
+    assert.equal(books[0].title, '神宠供应商');
+    assert.equal(books[0].author, '作者乙');
+    assert.equal(books[0].url, base + '/book/999/');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

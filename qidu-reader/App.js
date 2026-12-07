@@ -1,4 +1,6 @@
 import ChapterDrawer from './src/ChapterDrawer.jsx';
+import SourceSwitchSheet from './src/SourceSwitchSheet.jsx';
+import {applySourceSwitch} from './src/source-switch.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
@@ -80,6 +82,7 @@ function ReaderApp() {
   useEffect(()=>{if(!ready||!data.settings.startupEnabled||!data.settings.startupImage)return;setStartupVisible(true);const timer=setTimeout(()=>setStartupVisible(false),1800);return()=>clearTimeout(timer);},[ready]);
   useEffect(()=>{Speech.getAvailableVoicesAsync().then(items=>setVoices(items.filter(x=>/^zh|^cmn|^yue/i.test(x.language)))).catch(()=>{});},[]);
   const [detailTarget, setDetailTarget] = useState(null);
+  const [switchTarget, setSwitchTarget] = useState(null);
   const [annotationIndex,setAnnotationIndex]=useState(0);
   const [bookId, setBookId] = useState(null),
     [panel, setPanel] = useState(null),
@@ -138,6 +141,30 @@ function ReaderApp() {
     return latest.dahuilang || item.source.dahuilang
       ? {...latest, dahuilang: {...(item.source.dahuilang || {}), ...(latest.dahuilang || {})}}
       : latest;
+  };
+
+  const performSourceSwitch = async (targetBook, nextSource, candidate) => {
+    const resolvedSource = dataRef.current.sources.find(x => x.bookSourceUrl === nextSource.bookSourceUrl) || nextSource;
+    let info = candidate;
+    try { info = await bookInfo(resolvedSource, candidate); } catch {}
+    const freshChapters = await catalog(resolvedSource, info);
+    const latestBook = dataRef.current.books.find(b => b.id === targetBook.id) || targetBook;
+    const {book: switchedBook, matched} = applySourceSwitch(latestBook, resolvedSource, candidate, freshChapters, info);
+    cacheRef.current.invalidate();
+    setChapterLoadError('');
+    setCatalogNote('');
+    setData(d => ({
+      ...d,
+      books: d.books.map(b => b.id === latestBook.id ? switchedBook : b)
+    }));
+    setSwitchTarget(null);
+    if (detailTarget?.id === latestBook.id) setDetailTarget(switchedBook);
+    const matchDesc = matched.matchType === 'exact_title' || matched.matchType === 'partial_title'
+      ? `已按章节标题对齐到「${matched.matchedTitle}」`
+      : matched.matchType === 'chapter_number'
+        ? `已按章号对齐到「${matched.matchedTitle}」`
+        : `已定位到第 ${matched.index + 1} 章「${matched.matchedTitle}」`;
+    Alert.alert('换源成功', `已切换至「${resolvedSource.bookSourceName}」（共 ${switchedBook.chapters.length} 章）。\n${matchDesc}`);
   };
 
   const refreshBookCatalog = async (targetBookId, {silent = false} = {}) => {
@@ -275,7 +302,7 @@ function ReaderApp() {
       })
       .catch(error=>{if(active){setChapterLoadError(error.message||String(error));}});
     return()=>{active=false;if(prefetchTimer)clearTimeout(prefetchTimer);cacheRef.current.cancel();};
-  },[ready,readingActive,bookId,book?.index,book?.chapters.length,book?.source?.dahuilang?.server,book?.source?.dahuilang?.sessionVersion,settings.prefetch]);
+  },[ready,readingActive,bookId,book?.index,book?.chapters.length,book?.source?.bookSourceUrl,book?.originUrl,book?.source?.dahuilang?.server,book?.source?.dahuilang?.sessionVersion,settings.prefetch]);
   const run = async action => {
     if (busy) return;
     setBusy(true);
@@ -717,11 +744,20 @@ function ReaderApp() {
   const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · {(settings.fonts||[]).length} 个自定义字体</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>updateSettings({font:(settings.fonts||[]).find(f=>f.name===name)||null})}/><Choice items={[[1,'＋ 导入 TTF / OTF']]} onChange={()=>run(()=>pick('font'))}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})})}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>移除只取消字体列表引用，不影响书架。</Text></View>;
   const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;
   const settingView=renderSettings('主题'),speechSettings=renderSettings('朗读');
+  const switchSheet = (
+    <SourceSwitchSheet
+      visible={!!switchTarget}
+      book={switchTarget ? (data.books.find(b => b.id === switchTarget.id) || switchTarget) : null}
+      sources={data.sources}
+      onClose={() => setSwitchTarget(null)}
+      onSelectCandidate={(nextSource, candidate) => performSourceSwitch(switchTarget, nextSource, candidate)}
+    />
+  );
   const detailSheet = <Modal visible={!!detailTarget} transparent presentationStyle="overFullScreen" animationType="slide" onRequestClose={() => setDetailTarget(null)}><SafeAreaView style={[s.root, {
       backgroundColor: '#E5F0EC'
     }]}><GlassSurface contentCard={settings.flipFollowAppearance} style={s.readerToolbar} prominent><Text style={s.heading}>作品详情</Text><Button onPress={() => setDetailTarget(null)}>完成</Button></GlassSurface><ScrollView contentContainerStyle={{
         padding: 20
-      }}>{detailTarget && <BookDetails book={detailTarget} source={detailTarget.source} busy={busy} onFetched={info => updateBook(detailTarget.id, metadataPatch(info))} onRead={(info,index) => {
+      }}>{detailTarget && <BookDetails book={detailTarget} source={detailTarget.source} busy={busy} onSwitchSource={target => { setDetailTarget(null); setSwitchTarget(target); }} onFetched={info => updateBook(detailTarget.id, metadataPatch(info))} onRead={(info,index) => {
           setDetailTarget(null);
           openBook({
             ...detailTarget,
@@ -746,6 +782,15 @@ function ReaderApp() {
           <Text numberOfLines={1} style={s.readerPillTitle}>{book.title}</Text>
           <Text numberOfLines={1} style={s.readerPillSub}>{book.source?.bookSourceName || '本地书籍'}</Text>
         </TouchableOpacity>
+        {!!book.source && (
+          <TouchableOpacity
+            onPress={() => setSwitchTarget(book)}
+            accessibilityLabel="切换书源"
+            style={s.readerCircleBtn}
+          >
+            <Text style={[s.readerCircleText, {fontSize: 18}]}>⇄</Text>
+          </TouchableOpacity>
+        )}
         <TouchableOpacity
           disabled={catalogRefreshing}
           onPress={() => {
@@ -771,6 +816,9 @@ function ReaderApp() {
           <Text style={s.chapterErrTitle}>本章加载失败：{chapterLoadError}</Text>
           <View style={s.row}>
             <Button onPress={() => run(() => loadChapter(book, book.index))}>↻ 重试本章</Button>
+            {!!book.source && (
+              <Button active onPress={() => setSwitchTarget(book)}>⇄ 一键换源</Button>
+            )}
             {!!book.source && (
               <Button onPress={() => run(async () => {
                 await refreshBookCatalog(book.id);
@@ -822,7 +870,7 @@ function ReaderApp() {
     />}
     <Modal visible={!!panel&&panel!=='目录'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface>{panel==='段落批注'?<ParagraphNotes book={book} chapter={chapter} index={annotationIndex} busy={busy} onUpdate={paragraphNotes=>updateBook(book.id,{paragraphNotes})} onRefresh={()=>run(()=>loadChapter(book,book.index,{preserveProgress:true}))}/>:<ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
-              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}</AppearanceProvider>;
+              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView>}</SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}</AppearanceProvider>;
   }
   const updateDahuilangConfig = (selected, config) => setData(d => ({
     ...d,
@@ -839,13 +887,48 @@ function ReaderApp() {
         books: d.books.filter(x => x.id !== b.id)
       }))
     }])} importBook={() => run(() => pick('book'))} sourceId={sourceId} setSourceId={setSourceId} keyword={keyword} setKeyword={setKeyword} results={results} setResults={setResults} sourceText={sourceText} setSourceText={setSourceText} sourceUrl={sourceUrl} setSourceUrl={setSourceUrl} importLink={() => run(async () => addSources(await downloadSourceText(sourceUrl)))} importFile={() => run(() => pick('source'))} importText={() => run(async () => addSources(sourceText))} doSearch={(kwOverride, sourceOverride) => run(async () => {
-      const targetSource = sourceOverride || source || data.sources[0];
       const targetKeyword = (kwOverride !== undefined ? kwOverride : keyword).trim();
-      if (!targetSource || !targetKeyword) return;
+      if (!targetKeyword) return;
+      const isAllMode = sourceOverride === '__ALL__' || (sourceOverride === undefined && sourceId === '__ALL__');
       setResults([]);
+      if (isAllMode) {
+        if (!data.sources.length) return;
+        const settled = await Promise.allSettled(
+          data.sources.map(async s => ({source: s, books: await search(s, targetKeyword)}))
+        );
+        const aggregated = [];
+        const failedNames = [];
+        for (let i = 0; i < settled.length; i++) {
+          const item = settled[i];
+          if (item.status === 'fulfilled') {
+            for (const b of item.value.books || []) {
+              aggregated.push({...b, _source: item.value.source});
+            }
+          } else {
+            failedNames.push(data.sources[i].bookSourceName);
+          }
+        }
+        const kwLower = targetKeyword.toLowerCase();
+        aggregated.sort((a, b) => {
+          const score = x => {
+            const t = String(x.title || '').toLowerCase();
+            if (t === kwLower) return 100;
+            if (t.includes(kwLower)) return 60;
+            return 10;
+          };
+          return score(b) - score(a);
+        });
+        setResults(aggregated);
+        if (!aggregated.length) {
+          Alert.alert('没有搜索结果', failedNames.length ? `已尝试全部 ${data.sources.length} 个书源，其中 ${failedNames.join('、')} 连接失败或暂不可用。` : '全部书源均未找到相关书籍，可尝试缩短关键词。');
+        }
+        return;
+      }
+      const targetSource = sourceOverride || source || data.sources[0];
+      if (!targetSource) return;
       const found = await search(targetSource, targetKeyword);
-      setResults(found);
-      if (!found.length) Alert.alert('没有搜索结果', '请检查关键词或书源规则。');
+      setResults(found.map(item => ({...item, _source: targetSource})));
+      if (!found.length) Alert.alert('没有搜索结果', '请检查关键词或切换其他书源 / 选“全部书源”再试。');
     })} addOnline={addOnline} deleteSource={x => {
       setData(d => ({
         ...d,
@@ -863,7 +946,7 @@ function ReaderApp() {
       });
       setBookId(b.id);
 
-    }} />{detailSheet}</AppearanceProvider>;
+    }} />{detailSheet}{switchSheet}</AppearanceProvider>;
 }
 const s = StyleSheet.create({
   root: {

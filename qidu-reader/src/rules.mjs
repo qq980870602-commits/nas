@@ -48,9 +48,13 @@ function normalizeSourceItem(s) {
       }
     }
   }
-  if (typeof s.searchUrl === 'string') {
-    const cleaned = s.searchUrl.replace(/\{\{(?:key|page)\}\}/g, '');
-    try { assertRule(cleaned); } catch { warnings.push('搜索地址依赖 JS 或不支持的模板，当前无法搜索'); }
+  if (typeof s.searchUrl === 'string' && s.searchUrl.trim()) {
+    try {
+      parseSearchRequest(s, '测试', 1);
+    } catch {
+      const cleaned = s.searchUrl.replace(/\{\{(?:key|page)\}\}/g, '');
+      try { assertRule(cleaned); } catch { warnings.push('搜索地址依赖 JS 或不支持的模板，当前无法搜索'); }
+    }
   }
   if (s.jsLib) warnings.push('包含共享 JS 库，当前版本尚未执行');
   if (s.loginUrl || s.loginUi) warnings.push('此书源需要登录，当前版本未实现登录');
@@ -129,10 +133,31 @@ export function previewImportSources(text, existingSources = []) {
   };
 }
 
+function replaceSearchVars(text, source, keyword, page, {jsonValue = false} = {}) {
+  const base = String(source?.bookSourceUrl || '').replace(/\/+$/, '');
+  const encodedKey = jsonValue ? JSON.stringify(String(keyword)).slice(1, -1) : encodeURIComponent(keyword);
+  return String(text || '')
+    .replace(/\{\{\s*(?:baseUrl|source\.bookSourceUrl)\s*\}\}/g, base)
+    .replace(/\{\{\s*(?:java\.)?encodeURI\(\s*key\s*\)\s*\}\}/g, encodedKey)
+    .replace(/\{\{\s*key\s*\}\}/g, encodedKey)
+    .replace(/\{\{\s*page\s*\}\}/g, String(page));
+}
+
+function parseLooseJson(raw) {
+  const text = String(raw || '').trim();
+  try { return JSON.parse(text); } catch {}
+  // Normalize common Legado relaxed JSON (single quotes, unquoted keys, trailing commas) without eval
+  const normalized = text
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/([{,]\s*)([A-Za-z_$][\w$-]*)(\s*:)/g, '$1"$2"$3')
+    .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, inner) => JSON.stringify(inner.replace(/\\'/g, "'")));
+  return JSON.parse(normalized);
+}
+
 export function searchAddress(source, keyword, page = 1) {
   const rule = source.searchUrl;
   if (!rule || /,\s*\{/.test(rule)) throw new Error('当前仅支持 GET 搜索地址');
-  const replaced = rule.replace(/\{\{key\}\}/g, encodeURIComponent(keyword)).replace(/\{\{page\}\}/g, String(page));
+  const replaced = replaceSearchVars(rule, source, keyword, page);
   assertRule(replaced);
   try { return /^https?:\/\//.test(source.bookSourceUrl) ? new URL(replaced, source.bookSourceUrl).href : new URL(replaced).href; }
   catch { throw new Error('此书源使用自定义标识，搜索规则必须解析出完整 HTTP/HTTPS 地址'); }
@@ -141,13 +166,13 @@ export function searchAddress(source, keyword, page = 1) {
 export function parseSearchRequest(source, keyword, page = 1) {
   const rule = source.searchUrl;
   if (!rule || typeof rule !== 'string') throw new Error('书源缺少搜索地址');
-  // Safely extract static POST form search patterns written inside simple @js blocks (never eval scripts)
+  // Safely extract static POST/GET search patterns written inside simple @js blocks (never eval scripts)
   if (/^@js:|^<js>/i.test(rule.trim())) {
     const baseMatch = /['"](https?:\/\/[^'"\s]+)['"]/.exec(rule);
     const baseUrl = baseMatch?.[1] || (/^https?:\/\//.test(source.bookSourceUrl || '') ? source.bookSourceUrl : '');
-    const pathMatch = /['"](\/[^'",\s]+),['"]/.exec(rule);
+    const pathMatch = /['"](\/[^'",\s]+),?['"]/.exec(rule);
     const methodMatch = /['"]?method['"]?\s*:\s*['"](POST|GET)['"]/i.exec(rule);
-    const bodyKeyMatch = /['"]?body['"]?\s*:\s*['"]([a-zA-Z0-9_-]+=)['"]\s*\+/.exec(rule);
+    const bodyKeyMatch = /['"]?body['"]?\s*:\s*['"]([a-zA-Z0-9_.-]+=)['"]\s*\+/.exec(rule);
     if (baseUrl && pathMatch && methodMatch && bodyKeyMatch) {
       const targetUrl = new URL(pathMatch[1], baseUrl).href;
       return {
@@ -157,21 +182,28 @@ export function parseSearchRequest(source, keyword, page = 1) {
         body: bodyKeyMatch[1] + encodeURIComponent(keyword)
       };
     }
+    const getPathMatch = /['"](\/[^'"\s]*\?[^'"\s]*=)['"]\s*\+\s*(?:(?:java\.)?encodeURI(?:Component)?\(\s*key\s*\)|key)/.exec(rule);
+    if (baseUrl && getPathMatch) {
+      return {
+        url: new URL(getPathMatch[1] + encodeURIComponent(keyword), baseUrl).href,
+        method: 'GET',
+        headers: {Referer: baseUrl.replace(/\/+$/, '') + '/'},
+        body: undefined
+      };
+    }
   }
   const splitMatch = /^([\s\S]+?),\s*(\{[\s\S]*\})\s*$/.exec(rule.trim());
   if (!splitMatch) {
     return {url: searchAddress(source, keyword, page), method: 'GET', headers: {}, body: undefined};
   }
-  const urlPart = splitMatch[1].trim()
-    .replace(/\{\{key\}\}/g, encodeURIComponent(keyword))
-    .replace(/\{\{page\}\}/g, String(page));
+  const urlPart = replaceSearchVars(splitMatch[1].trim(), source, keyword, page);
   assertRule(urlPart);
   let url;
   try { url = /^https?:\/\//.test(source.bookSourceUrl) ? new URL(urlPart, source.bookSourceUrl).href : new URL(urlPart).href; }
   catch { throw new Error('搜索地址格式无效'); }
 
   let opts;
-  try { opts = JSON.parse(splitMatch[2]); } catch { throw new Error('搜索请求参数 JSON 无法解析'); }
+  try { opts = parseLooseJson(splitMatch[2]); } catch { throw new Error('搜索请求参数 JSON 无法解析'); }
   const method = String(opts.method || 'GET').toUpperCase();
   if (!['GET', 'POST'].includes(method)) throw new Error('暂不支持此搜索请求方法：' + method);
   const headers = opts.headers && typeof opts.headers === 'object' ? {...opts.headers} : {};
@@ -179,9 +211,7 @@ export function parseSearchRequest(source, keyword, page = 1) {
   if (opts.body !== undefined && opts.body !== null) {
     const rawBody = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
     const isJson = /json/i.test(headers['Content-Type'] || headers['content-type'] || '') || rawBody.trim().startsWith('{');
-    body = rawBody
-      .replace(/\{\{key\}\}/g, isJson ? JSON.stringify(String(keyword)).slice(1, -1) : encodeURIComponent(keyword))
-      .replace(/\{\{page\}\}/g, String(page));
+    body = replaceSearchVars(rawBody, source, keyword, page, {jsonValue: isJson});
     assertRule(body);
     if (!headers['Content-Type'] && !headers['content-type']) {
       headers['Content-Type'] = isJson ? 'application/json' : 'application/x-www-form-urlencoded';

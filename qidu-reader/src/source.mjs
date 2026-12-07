@@ -324,7 +324,9 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) throw new Error('请求失败 HTTP ' + response.status);
-    return context(await response.text());
+    const parsed = context(await response.text());
+    parsed.finalUrl = response.url || url;
+    return parsed;
   } finally {
     clearTimeout(timer);
   }
@@ -365,19 +367,64 @@ export async function search(source, keyword) {
   if (isSudugu(source)) return suduguClient.search(source, keyword);
   if (isDahuilang(source)) return dahuilangClient.search(source, keyword);
   const req = parseSearchRequest(source, keyword);
-  const ctx = await load(req.url, source, req);
+  let ctx;
+  try {
+    ctx = await load(req.url, source, req);
+  } catch (err) {
+    if (/429/.test(String(err?.message || ''))) {
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      ctx = await load(req.url, source, req);
+    } else {
+      throw err;
+    }
+  }
   const r = source.ruleSearch;
   if (!r?.bookList || !r.name || !r.bookUrl) throw new Error('缺少搜索列表、书名或书籍链接规则');
-  return rows(ctx, r.bookList).map(item => ({
-    title: first(item, r.name),
-    author: first(item, r.author),
-    intro: r.intro ? first(item, r.intro) : '',
-    category: r.kind ? first(item, r.kind) : '',
-    wordCount: r.wordCount ? first(item, r.wordCount) : '',
-    latestChapter: r.lastChapter ? first(item, r.lastChapter) : '',
-    coverUrl: r.coverUrl ? (() => { try { return absolute(first(item, r.coverUrl), req.url); } catch { return ''; } })() : '',
-    url: absolute(first(item, r.bookUrl), req.url)
-  }));
+  const baseUrl = ctx.finalUrl || req.url;
+  const fallbackAuthorRule = source.ruleExplore?.author || '';
+  const list = [];
+  const seen = new Set();
+  for (const item of rows(ctx, r.bookList)) {
+    const title = first(item, r.name);
+    const rawUrl = first(item, r.bookUrl);
+    if (!title || !rawUrl) continue;
+    let url;
+    try { url = absolute(rawUrl, baseUrl); } catch { continue; }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    let author = r.author ? first(item, r.author) : '';
+    if (!author && 'html' in item) {
+      author = first(item, 'div.btm@ownText') || (fallbackAuthorRule ? first(item, fallbackAuthorRule) : '');
+    }
+    list.push({
+      title,
+      author,
+      intro: r.intro ? first(item, r.intro) : '',
+      category: r.kind ? first(item, r.kind) : '',
+      wordCount: r.wordCount ? first(item, r.wordCount) : '',
+      latestChapter: r.lastChapter ? first(item, r.lastChapter) : '',
+      coverUrl: r.coverUrl ? (() => { try { return absolute(first(item, r.coverUrl), baseUrl); } catch { return ''; } })() : '',
+      url
+    });
+  }
+  // Some novel sites redirect exact-title searches straight to the book detail page (302)
+  if (!list.length && ctx.finalUrl && ctx.finalUrl !== req.url && source.ruleBookInfo?.name) {
+    const info = source.ruleBookInfo;
+    const directTitle = first(ctx, info.name);
+    if (directTitle) {
+      list.push({
+        title: directTitle,
+        author: info.author ? first(ctx, info.author) : '',
+        intro: info.intro ? first(ctx, info.intro) : '',
+        category: info.kind ? first(ctx, info.kind) : '',
+        wordCount: info.wordCount ? first(ctx, info.wordCount) : '',
+        latestChapter: info.lastChapter ? first(ctx, info.lastChapter) : '',
+        coverUrl: info.coverUrl ? (() => { try { return absolute(first(ctx, info.coverUrl), ctx.finalUrl); } catch { return ''; } })() : '',
+        url: ctx.finalUrl
+      });
+    }
+  }
+  return list;
 }
 
 export async function catalog(source, book) {
