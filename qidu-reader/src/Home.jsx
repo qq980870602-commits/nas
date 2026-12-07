@@ -465,6 +465,12 @@ export default function Home(p) {
                               )}
                               <View style={u.badgeRow}>
                                 {b.newChaptersCount > 0 && <Text style={[u.pillTag, {backgroundColor: '#22B07D', color: '#FFFFFF', fontWeight: '700'}]}>+{b.newChaptersCount} 新章</Text>}
+                                {!!b.source && (() => {
+                                  const srcShort = isDahuilang(b.source)
+                                    ? `大灰狼${b.dahuilang?.source ? '·' + b.dahuilang.source : (b.originName && b.originName !== b.source.bookSourceName ? '·' + b.originName : '')}`
+                                    : String(b.source.bookSourceName || '').replace(/（.*?）|\(.*?\)/g, '').trim() || b.source.bookSourceName;
+                                  return <Text style={[u.pillTag, {backgroundColor: '#23303A', color: '#93C5FD'}]}>{srcShort}</Text>;
+                                })()}
                                 {!!wordsText && <Text style={[u.pillTag, {backgroundColor: '#1E3A34', color: '#6EE7B7'}]}>{wordsText}</Text>}
                                 {!!b.category && <Text style={[u.pillTag, {backgroundColor: '#2B3330', color: '#CBD5D0'}]}>{String(b.category).split(/[,\s/]/)[0]}</Text>}
                                 {!!b.status && <Text style={[u.pillTag, {backgroundColor: '#3B234A', color: '#E879F9'}]}>{b.status}</Text>}
@@ -666,7 +672,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.4</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.5</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -730,11 +736,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.4'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.5'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.4" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.5" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -877,7 +883,9 @@ export default function Home(p) {
 
                   {displayList.map((item, i) => {
                     const itemSource = item._source || source;
-                    const shortSourceName = String(itemSource?.bookSourceName || '').replace(/\(vip完全版\)|（vip完全版）/gi, '').trim();
+                    const baseName = String(itemSource?.bookSourceName || '').replace(/\(vip完全版\)|（vip完全版）/gi, '').trim();
+                    const subOrigin = item.dahuilang?.source || (item.originName && item.originName !== itemSource?.bookSourceName ? item.originName : '');
+                    const shortSourceName = subOrigin ? `${baseName} · ${subOrigin}` : baseName;
                     return (
                     <View key={(itemSource?.bookSourceUrl || '') + item.url + i} style={u.darkCard}>
                       <Text style={u.bookTitle} numberOfLines={2}>{item.title}</Text>

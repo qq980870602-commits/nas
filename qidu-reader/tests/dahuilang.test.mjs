@@ -14,6 +14,9 @@ test('段评正文使用会员会话，社区页面仅携带当前线路 Cookie'
   assert.ok(!JSON.stringify(data).includes('session'));
   const page=await client.communityPage(source,data.communityReviews[0].url);
   assert.equal(page.headers.Cookie,'qttoken=session; deviceId=device');
+  const migrated=await client.communityPage(source,'https://two.example/fanqie_comment?paragraph_id=9');
+  assert.equal(migrated.uri,'https://one.example/fanqie_comment?paragraph_id=9');
+  assert.equal(migrated.headers.Cookie,'qttoken=session; deviceId=device');
   await assert.rejects(()=>client.communityPage(source,'https://other.example/fanqie_comment'),/当前书源/);
   const anonymous=createDahuilangClient();
   await assert.rejects(()=>anonymous.communityPage(source,'https://one.example/fanqie_comment'),/登录/);

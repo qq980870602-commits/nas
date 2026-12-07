@@ -382,7 +382,17 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     },
     async communityPage(source, url) {
       const {server} = dahuilangConfig(source);
-      const uri = reviewAddress(url, server);
+      let targetUrl = url;
+      try {
+        const parsed = new URL(String(url), server);
+        const serverUrl = new URL(server);
+        const knownOrigins = new Set(dahuilangServers(source).map(s => { try { return new URL(s).origin; } catch { return ''; } }).filter(Boolean));
+        const sameLanggeFamily = /(?:^|\.)langge\.uk$/i.test(parsed.hostname) && /(?:^|\.)langge\.uk$/i.test(serverUrl.hostname);
+        if (parsed.origin !== server && ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password && (knownOrigins.has(parsed.origin) || sameLanggeFamily)) {
+          targetUrl = server + parsed.pathname + parsed.search;
+        }
+      } catch {}
+      const uri = reviewAddress(targetUrl, server);
       const session = await sessionProvider(source);
       if (!session?.token || !session.deviceId || session.server !== server) throw Error('请先登录当前大灰狼线路');
       if (/[\r\n;]/.test(session.token + session.deviceId)) throw Error('会话格式无效，请重新登录');

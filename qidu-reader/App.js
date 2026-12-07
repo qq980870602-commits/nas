@@ -3,7 +3,7 @@ import SourceSwitchSheet from './src/SourceSwitchSheet.jsx';
 import AppUpdateSheet from './src/AppUpdateSheet.jsx';
 import {APP_VERSION, APP_VERSION_CODE, checkAppUpdate} from './src/app-update.mjs';
 import {applySourceSwitch} from './src/source-switch.mjs';
-import {cleanAndRankSearchResults} from './src/search-filter.mjs';
+import {cleanAndRankSearchResults, normalizeSearchText} from './src/search-filter.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
@@ -694,18 +694,7 @@ function ReaderApp() {
     updateBook(current.id,{index,progress:index < current.index ? .999 : 0,lastRead:Date.now(),newChaptersCount:0});
     setPanel(null);lastParagraph.current=0;
   };
-  const addOnline = (item, selectedSource = source, readNow = true, startIndex, knownChapters) => run(async () => {
-    const resolved = (selectedSource && dataRef.current.sources.find(s => s.bookSourceUrl === selectedSource.bookSourceUrl)) || selectedSource;
-    if (!resolved) throw new Error('请先选择书源');
-    const existing = dataRef.current.books.find(b =>
-      (b.originUrl === item.url && b.source?.bookSourceUrl === resolved.bookSourceUrl)
-      || (b.title === item.title && (b.author || '') === (item.author || '') && b.source?.bookSourceUrl === resolved.bookSourceUrl)
-    );
-    if (existing) {
-      if (readNow) openBook(startIndex===undefined?existing:{...existing,index:Math.max(0,Math.min(existing.chapters.length-1,startIndex)),progress:0});
-      else Alert.alert('已在书架', `《${existing.title}》已经在你的书架中`);
-      return;
-    }
+  const commitAddOnline = async (item, resolved, readNow, startIndex, knownChapters) => {
     let info = item;
     if (!item.infoFetchedAt || Date.now() - item.infoFetchedAt > 300000) {
       try { info = await bookInfo(resolved, item); } catch {}
@@ -725,7 +714,6 @@ function ReaderApp() {
       progress: 0,
       lastRead: Date.now()
     };
-    // Always add to bookshelf immediately once catalog succeeds, never lose the book if chapter 1 temporarily fails.
     setData(d => {
       if (d.books.some(x => x.originUrl === b.originUrl && x.source?.bookSourceUrl === resolved.bookSourceUrl)) return d;
       return {...d, books: [b, ...d.books]};
@@ -737,6 +725,51 @@ function ReaderApp() {
     } else {
       Alert.alert('已加入书架', `《${b.title}》（共 ${chapters.length} 章）已加入书架`);
     }
+  };
+
+  const addOnline = (item, selectedSource = source, readNow = true, startIndex, knownChapters) => run(async () => {
+    const resolved = (selectedSource && dataRef.current.sources.find(s => s.bookSourceUrl === selectedSource.bookSourceUrl)) || selectedSource;
+    if (!resolved) throw new Error('请先选择书源');
+    const existing = dataRef.current.books.find(b =>
+      (b.originUrl === item.url && b.source?.bookSourceUrl === resolved.bookSourceUrl)
+      || (b.title === item.title && (b.author || '') === (item.author || '') && b.source?.bookSourceUrl === resolved.bookSourceUrl)
+    );
+    if (existing) {
+      if (readNow) openBook(startIndex===undefined?existing:{...existing,index:Math.max(0,Math.min(existing.chapters.length-1,startIndex)),progress:0});
+      else Alert.alert('已在书架', `《${existing.title}》已经在你的书架中`);
+      return;
+    }
+    const targetNorm = normalizeSearchText(item.title);
+    const sameBookOtherSource = targetNorm ? dataRef.current.books.find(b => {
+      if (!b.source) return false;
+      if (normalizeSearchText(b.title) !== targetNorm) return false;
+      const a1 = normalizeSearchText(b.author || ''), a2 = normalizeSearchText(item.author || '');
+      return !a1 || !a2 || a1 === a2;
+    }) : null;
+    if (sameBookOtherSource) {
+      const oldOrigin = sameBookOtherSource.source?.bookSourceName || '原书源';
+      const oldChap = sameBookOtherSource.chapters?.[sameBookOtherSource.index]?.title || `第 ${(sameBookOtherSource.index || 0) + 1} 章`;
+      Alert.alert(
+        `书架已有《${sameBookOtherSource.title}》`,
+        `当前书架中已有来自「${oldOrigin}」的同名书（已读至 ${oldChap}）。要直接为它换源并保留阅读进度，还是作为新书再存一本？`,
+        [
+          {text: '取消', style: 'cancel'},
+          {text: '仍保留两本', onPress: () => run(() => commitAddOnline(item, resolved, readNow, startIndex, knownChapters))},
+          {
+            text: '直接换源（保留进度）',
+            onPress: () => run(async () => {
+              await performSourceSwitch(sameBookOtherSource, resolved, item);
+              if (readNow) {
+                const updated = dataRef.current.books.find(x => x.id === sameBookOtherSource.id);
+                if (updated) openBook(updated);
+              }
+            })
+          }
+        ]
+      );
+      return;
+    }
+    await commitAddOnline(item, resolved, readNow, startIndex, knownChapters);
   });
   const importTts=text=>run(async()=>{const imported=parseTtsSources(text);updateSettings({ttsSources:[...(settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported]});Alert.alert('已导入朗读源',imported.length+' 个');});
   const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await FS.readAsStringAsync(result.assets[0].uri));updateSettings({ttsSources:[...(settings.ttsSources||[]),...imported]});});
@@ -850,7 +883,7 @@ function ReaderApp() {
       backgroundColor: '#E5F0EC'
     }]}><GlassSurface contentCard={settings.flipFollowAppearance} style={s.readerToolbar} prominent><Text style={s.heading}>作品详情</Text><Button onPress={() => setDetailTarget(null)}>完成</Button></GlassSurface><ScrollView contentContainerStyle={{
         padding: 20
-      }}>{detailTarget && <BookDetails book={detailTarget} source={detailTarget.source} busy={busy} onSwitchSource={target => { setDetailTarget(null); setSwitchTarget(target); }} onFetched={info => updateBook(detailTarget.id, metadataPatch(info))} onRead={(info,index) => {
+      }}>{detailTarget && <BookDetails book={detailTarget} source={detailTarget.source} busy={busy} onSwitchSource={target => { setDetailTarget(null); setSwitchTarget(target); }} onRemove={target => Alert.alert('移出书架', `确认将《${target.title}》移出书架？`, [{text: '取消', style: 'cancel'}, {text: '移出', style: 'destructive', onPress: () => { setDetailTarget(null); if (bookId === target.id) setBookId(null); setData(d => ({...d, books: d.books.filter(x => x.id !== target.id)})); }}])} onFetched={info => updateBook(detailTarget.id, metadataPatch(info))} onRead={(info,index) => {
           setDetailTarget(null);
           openBook({
             ...detailTarget,
@@ -1025,7 +1058,7 @@ function ReaderApp() {
     />}
     {panel==='段落批注'&&<ParagraphNotes
       visible={panel==='段落批注'}
-      book={book}
+      book={{...book, source: resolveBookSource(book) || book.source}}
       chapter={chapter}
       index={annotationIndex}
       busy={busy}

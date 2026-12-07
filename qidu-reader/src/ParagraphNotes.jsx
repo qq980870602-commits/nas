@@ -27,6 +27,7 @@ export default function ParagraphNotes({
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [webLoading, setWebLoading] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
   const autoRefreshedRef = useRef('');
 
   useEffect(() => {
@@ -77,7 +78,17 @@ export default function ParagraphNotes({
         if (active) setLoading(false);
       });
     return () => { active = false; };
-  }, [visible, tab, entry?.url, book?.source?.dahuilang?.server, book?.source?.dahuilang?.sessionVersion]);
+  }, [visible, tab, entry?.url, book?.source?.dahuilang?.server, book?.source?.dahuilang?.sessionVersion, reloadTick]);
+
+  const handleRetry = () => {
+    setError('');
+    if (entry?.url) {
+      const cacheKey = `${book.source?.bookSourceUrl || ''}::${book.source?.dahuilang?.server || ''}::${book.source?.dahuilang?.sessionVersion || 0}::${entry.url}`;
+      requestCache.delete(cacheKey);
+    }
+    setReloadTick(v => v + 1);
+    if (!entry?.url) onRefresh?.();
+  };
 
   const write = items => onUpdate?.({...book.paragraphNotes, [noteKey(chapter, index)]: items});
   const add = () => {
@@ -107,7 +118,7 @@ export default function ParagraphNotes({
               </View>
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 8}}>
                 {tab === '书源段评' && !!book?.source && (
-                  <Pressable disabled={busy || loading} onPress={() => onRefresh?.()} style={s.iconBtn} accessibilityLabel="刷新段评">
+                  <Pressable disabled={busy || loading} onPress={handleRetry} style={s.iconBtn} accessibilityLabel="刷新段评">
                     <Text style={s.iconText}>{busy || loading ? '…' : '↻'}</Text>
                   </Pressable>
                 )}
@@ -130,10 +141,10 @@ export default function ParagraphNotes({
                   </View>
                 )}
 
-                {!!error && (
+                {!!error && !loading && !busy && (
                   <View style={s.errCard}>
                     <Text style={s.errText}>{error}</Text>
-                    <Pressable onPress={() => onRefresh?.()} style={s.retryBtn}>
+                    <Pressable onPress={handleRetry} style={s.retryBtn}>
                       <Text style={s.retryText}>↻ 重新加载</Text>
                     </Pressable>
                   </View>
