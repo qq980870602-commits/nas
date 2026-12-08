@@ -439,3 +439,32 @@ test('美阅书屋风格：XPath 末尾直拼 @text/@href/@src、following:: 轴
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('目录自愈：自动跟进折叠目录页并在 following:: 锚点变动时兜底提取章节', async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/book/folded') {
+      res.end('<h1>国民律师</h1><a href="/book/folded/chapters">查看全部章节</a>');
+    } else if (req.url === '/book/folded/chapters') {
+      res.end('<h3>章节列表</h3><ul><li><a href="/read/1">第1章 庭审</a></li><li><a href="/read/2">第2章 胜诉</a></li></ul>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const source = {
+      bookSourceUrl: base,
+      ruleToc: {
+        chapterList: "//h2[contains(text(),'全部章节')]/following::a[contains(@href,'/read/')]",
+        chapterName: 'text',
+        chapterUrl: '@href'
+      }
+    };
+    const chaps = await catalog(source, {url: base + '/book/folded'});
+    assert.deepEqual(chaps.map(c => c.title), ['第1章 庭审', '第2章 胜诉']);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

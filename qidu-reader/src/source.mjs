@@ -552,6 +552,18 @@ async function decodeResponseBody(response, source) {
   return new TextDecoder('utf-8').decode(bytes);
 }
 
+const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36';
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+function defaultUserAgentFor(url, source) {
+  try {
+    const host = new URL(url || source?.bookSourceUrl || '').hostname.toLowerCase();
+    if (/^(?:m|wap|mobile)\./.test(host)) return MOBILE_UA;
+    if (/^www\./.test(host)) return DESKTOP_UA;
+  } catch {}
+  return MOBILE_UA;
+}
+
 async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body} = {}) {
   if (!/^https?:\/\//.test(url)) throw new Error('仅支持 HTTP/HTTPS 地址');
   const controller = new AbortController();
@@ -563,7 +575,7 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     } else if (source.header && typeof source.header === 'object') {
       baseHeaders = source.header;
     }
-    const headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36', ...baseHeaders, ...extraHeaders};
+    const headers = {'User-Agent': defaultUserAgentFor(url, source), ...baseHeaders, ...extraHeaders};
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) {
@@ -688,6 +700,66 @@ export async function search(source, keyword) {
   return list;
 }
 
+function extractChaptersFromCtx(ctx, r, pageUrl, source, seenChapters, outChapters) {
+  let added = 0;
+  for (const item of rows(ctx, r.chapterList, source)) {
+    const title = first(item, r.chapterName, source);
+    const rawHref = first(item, r.chapterUrl, source);
+    if (!title || !rawHref) continue;
+    const {url: cleanHref, webView} = stripUrlOptions(rawHref);
+    if (!cleanHref) continue;
+    const chapterUrl = absolute(cleanHref, pageUrl);
+    if (seenChapters.has(chapterUrl)) continue;
+    seenChapters.add(chapterUrl);
+    outChapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
+    added++;
+  }
+  return added;
+}
+
+function findFoldedTocLink(ctx, baseUrl) {
+  if (!ctx || !('html' in ctx)) return '';
+  for (const node of selectAll('a[href]', ctx.html)) {
+    const label = normalizeSpace(textContent(node));
+    const href = String(node.attribs?.href || '').trim();
+    if (!href || href === '#' || /^javascript:/i.test(href)) continue;
+    if (/^(?:全部章节|查看全部章节|全部目录|查看全部目录|完整目录|章节目录|点击查看全部目录|展开全部章节)/.test(label)) {
+      try {
+        const abs = absolute(href, baseUrl);
+        if (sameOrigin(abs, baseUrl) && abs !== baseUrl) return abs;
+      } catch {}
+    }
+  }
+  return '';
+}
+
+function extractFallbackFollowingChapters(ctx, r, pageUrl, source, seenChapters, outChapters) {
+  if (!ctx || !('html' in ctx)) return 0;
+  const rawList = String(r.chapterList || '');
+  const tailMatch = /\/(?:following|following-sibling)::([\s\S]+)$/.exec(rawList);
+  if (!tailMatch) return 0;
+  const fallbackRule = '//' + tailMatch[1].trim();
+  let added = 0;
+  try {
+    const items = rows(ctx, fallbackRule, source);
+    for (const item of items) {
+      const title = safeFirst(item, r.chapterName, source);
+      const rawHref = safeFirst(item, r.chapterUrl, source);
+      if (!title || !rawHref || title.length < 2) continue;
+      if (/^(?:开始阅读|立即阅读|继续阅读|加入书架|上一页|下一页|首页|尾页)$/.test(title)) continue;
+      const {url: cleanHref, webView} = stripUrlOptions(rawHref);
+      if (!cleanHref) continue;
+      let chapterUrl;
+      try { chapterUrl = absolute(cleanHref, pageUrl); } catch { continue; }
+      if (seenChapters.has(chapterUrl)) continue;
+      seenChapters.add(chapterUrl);
+      outChapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
+      added++;
+    }
+  } catch {}
+  return added;
+}
+
 export async function catalog(source, book) {
   if (isSudugu(source)) return suduguClient.catalog(source, book);
   if (isDahuilang(source)) return dahuilangClient.catalog(source, book);
@@ -706,6 +778,8 @@ export async function catalog(source, book) {
   const seenPages = new Set();
   let pageUrl = url;
   const maxPages = 50;
+  let firstCtx = null;
+  let firstPageUrl = url;
 
   while (pageUrl) {
     if (seenPages.has(pageUrl)) break;
@@ -724,26 +798,63 @@ export async function catalog(source, book) {
         throw err;
       }
     }
-    for (const item of rows(ctx, r.chapterList, source)) {
-      const title = first(item, r.chapterName, source);
-      const rawHref = first(item, r.chapterUrl, source);
-      if (!title || !rawHref) continue;
-      const {url: cleanHref, webView} = stripUrlOptions(rawHref);
-      if (!cleanHref) continue;
-      const chapterUrl = absolute(cleanHref, pageUrl);
-      if (seenChapters.has(chapterUrl)) continue;
-      seenChapters.add(chapterUrl);
-      chapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
-    }
+    const effectiveUrl = ctx.finalUrl || pageUrl;
+    if (!firstCtx) { firstCtx = ctx; firstPageUrl = effectiveUrl; }
+    extractChaptersFromCtx(ctx, r, effectiveUrl, source, seenChapters, chapters);
 
     if (!r.nextTocUrl) break;
     const rawNext = safeFirst(ctx, r.nextTocUrl, source).trim();
     if (!rawNext || rawNext === '#') break;
     let nextUrl;
-    try { nextUrl = absolute(rawNext, pageUrl); } catch { break; }
-    if (!sameOrigin(nextUrl, url)) throw new Error('目录分页链接超出当前站点范围');
+    try { nextUrl = absolute(rawNext, effectiveUrl); } catch { break; }
+    if (!sameOrigin(nextUrl, effectiveUrl) && !sameOrigin(nextUrl, url)) throw new Error('目录分页链接超出当前站点范围');
     if (seenPages.has(nextUrl)) break;
     pageUrl = nextUrl;
+  }
+
+  // Fallback 1: If a desktop www. source was redirected to m. or used mobile page, retry www. with Desktop UA
+  if (!chapters.length) {
+    try {
+      const srcHost = new URL(source.bookSourceUrl).hostname;
+      const curUrl = new URL(firstPageUrl);
+      if (/^www\./i.test(srcHost) && curUrl.hostname !== srcHost) {
+        const desktopUrl = `${curUrl.protocol}//${srcHost}${curUrl.pathname}${curUrl.search}`;
+        const desktopCtx = await load(desktopUrl, source, {headers: {'User-Agent': DESKTOP_UA}});
+        extractChaptersFromCtx(desktopCtx, r, desktopCtx.finalUrl || desktopUrl, source, seenChapters, chapters);
+        if (!chapters.length) firstCtx = desktopCtx;
+        firstPageUrl = desktopCtx.finalUrl || desktopUrl;
+      }
+    } catch {}
+  }
+
+  // Fallback 2: Follow common "全部章节 / 完整目录" link on mobile detail pages
+  if (!chapters.length && firstCtx) {
+    const foldedUrl = findFoldedTocLink(firstCtx, firstPageUrl);
+    if (foldedUrl) {
+      try {
+        const foldedCtx = await load(foldedUrl, source);
+        const eff = foldedCtx.finalUrl || foldedUrl;
+        extractChaptersFromCtx(foldedCtx, r, eff, source, seenChapters, chapters);
+        if (!chapters.length) extractFallbackFollowingChapters(foldedCtx, r, eff, source, seenChapters, chapters);
+      } catch {}
+    }
+  }
+
+  // Fallback 3: Relax following:: anchor when heading tag/text differs between mobile & desktop templates
+  if (!chapters.length && firstCtx) {
+    extractFallbackFollowingChapters(firstCtx, r, firstPageUrl, source, seenChapters, chapters);
+  }
+
+  // Fallback 4: Dynamic JS-rendered catalog via native hidden WebView
+  if (!chapters.length && hasDynamicHtmlRenderer() && firstCtx && 'html' in firstCtx) {
+    try {
+      const renderedHtml = await renderDynamicHtml(firstPageUrl, {});
+      if (renderedHtml) {
+        const dynCtx = context(renderedHtml);
+        extractChaptersFromCtx(dynCtx, r, firstPageUrl, source, seenChapters, chapters);
+        if (!chapters.length) extractFallbackFollowingChapters(dynCtx, r, firstPageUrl, source, seenChapters, chapters);
+      }
+    } catch {}
   }
 
   if (!chapters.length) throw new Error('目录为空，请检查规则或登录限制');
