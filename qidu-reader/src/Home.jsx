@@ -23,6 +23,7 @@ import {StatusBar} from 'expo-status-bar';
 import {dayKey, recentDays, streak} from './stats.mjs';
 import {dahuilangConfig, dahuilangLineLabel, isDahuilang} from './dahuilang.mjs';
 import {hasDiscovery} from './source.mjs';
+import {siteRootForUrl} from './web-extract.mjs';
 import Discover from './Discover.jsx';
 import ReplacementSettings from './ReplacementSettings.jsx';
 import {AppearanceSettings, Step, TocSettings} from './Customize.jsx';
@@ -261,6 +262,8 @@ export default function Home(p) {
   const [sourceGridMode, setSourceGridMode] = useState(true);
   const [dhlConsoleSourceId, setDhlConsoleSourceId] = useState(null);
   const [strictSearch, setStrictSearch] = useState(true);
+  const [bookUrlInput, setBookUrlInput] = useState('');
+  const [bookUrlSourceId, setBookUrlSourceId] = useState('');
 
   const scheme = useColorScheme();
   const appAppearance = {
@@ -330,11 +333,21 @@ export default function Home(p) {
     });
   }, [data.sources, selectedGroup, siteQuery]);
 
+  const openSourceMenu = target => {
+    Alert.alert(target.bookSourceName, target.bookSourceUrl, [
+      {text: '取消', style: 'cancel'},
+      ...(p.onVerifySource ? [{text: '🌐 打开网页手动验证', onPress: () => p.onVerifySource(target)}] : []),
+      {text: '移除书源', style: 'destructive', onPress: () => confirmDeleteSource(target)}
+    ]);
+  };
+
   const sheetTitle = sheet === '导入'
     ? '导入书源'
     : sheet === '书源校验'
       ? '书源批量校验与管理'
-      : sheet;
+      : sheet === '添加网址'
+        ? '通过网址添加书籍'
+        : sheet;
 
   const dockValue = tab === '发现' ? '书源' : tab === '书签' ? '书架' : tab;
 
@@ -371,6 +384,9 @@ export default function Home(p) {
                       <Text style={u.circleBtnText}>{p.shelfRefreshing ? '…' : '↻'}</Text>
                     </Pressable>
                   )}
+                  <Pressable onPress={() => { setBookUrlInput(''); setBookUrlSourceId(''); setSheet('添加网址'); }} style={u.circleBtn} accessibilityLabel="通过网址添加书籍">
+                    <Text style={u.circleBtnText}>🔗</Text>
+                  </Pressable>
                   <Pressable onPress={importBook} style={u.circleBtn} accessibilityLabel="导入本地TXT">
                     <Text style={u.circleBtnText}>✎</Text>
                   </Pressable>
@@ -563,19 +579,19 @@ export default function Home(p) {
                           if (canDiscover) setTab('发现');
                           else openSearchTab(x);
                         }}
-                        onLongPress={() => (isDhl ? openDhlConsole(x) : confirmDeleteSource(x))}
+                        onLongPress={() => (isDhl ? openDhlConsole(x) : openSourceMenu(x))}
                         style={({pressed}) => [u.sourceGridCard, pressed && {opacity: 0.84}]}
                       >
                         <Pressable
                           onPress={e => {
                             e.stopPropagation?.();
                             if (isDhl) openDhlConsole(x);
-                            else confirmDeleteSource(x);
+                            else openSourceMenu(x);
                           }}
                           style={u.miniGear}
-                          accessibilityLabel={isDhl ? '大灰狼登录与设置' : '移除书源'}
+                          accessibilityLabel={isDhl ? '大灰狼登录与设置' : '书源操作（验证或移除）'}
                         >
-                          <Text style={{color: '#CBD5D0', fontSize: 12}}>{isDhl ? '⚙' : '✕'}</Text>
+                          <Text style={{color: '#CBD5D0', fontSize: 12}}>{isDhl ? '⚙' : '⋯'}</Text>
                         </Pressable>
                         <View style={[u.sourceIcon, {backgroundColor: isDhl ? '#B94737' : ['#3B82F6', '#0EA5E9', '#8B5CF6', '#D97706'][i % 4]}]}>
                           <Text style={{color: '#fff', fontSize: 24, fontWeight: '700'}}>
@@ -626,11 +642,15 @@ export default function Home(p) {
                           )}
                         </View>
                         <View style={{flexDirection: 'row', gap: 6}}>
-                          {isDhl && (
+                          {isDhl ? (
                             <Pressable onPress={() => openDhlConsole(x)} style={u.listActionBtn}>
                               <Text style={u.listActionText}>⚙ 登录</Text>
                             </Pressable>
-                          )}
+                          ) : p.onVerifySource ? (
+                            <Pressable onPress={() => p.onVerifySource(x)} style={u.listActionBtn}>
+                              <Text style={u.listActionText}>🌐 验证</Text>
+                            </Pressable>
+                          ) : null}
                           <Pressable onPress={() => confirmDeleteSource(x)} style={u.listActionBtn}>
                             <Text style={[u.listActionText, {color: '#F87171'}]}>删</Text>
                           </Pressable>
@@ -672,7 +692,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.8</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.9</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -736,11 +756,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.8'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.9'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.8" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.9" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -981,6 +1001,82 @@ export default function Home(p) {
                   onClose={close}
                 />
               )}
+              {sheet === '添加网址' && (() => {
+                const autoRoot = siteRootForUrl(bookUrlInput.trim());
+                const autoMatched = autoRoot ? data.sources.find(s => siteRootForUrl(s.bookSourceUrl) === autoRoot) : null;
+                const chosenSource = (bookUrlSourceId && data.sources.find(s => s.bookSourceUrl === bookUrlSourceId)) || autoMatched || null;
+                return (
+                  <View style={{gap: 14}}>
+                    <View style={u.darkCard}>
+                      <Text style={u.cardHeading}>粘贴书籍详情页网址</Text>
+                      <Text style={u.darkMuted}>当某个书源站内搜索不通、或书籍用了别名时，可直接粘贴该书的详情页链接（例如 https://www.biqugexs9.com/175_175436/）解析目录并加入书架。</Text>
+                      <TextInput
+                        value={bookUrlInput}
+                        onChangeText={setBookUrlInput}
+                        placeholder="https://..."
+                        placeholderTextColor="#8D9994"
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        style={{
+                          backgroundColor: '#1E2723',
+                          color: '#F3F4F6',
+                          borderRadius: 14,
+                          paddingHorizontal: 14,
+                          paddingVertical: 12,
+                          fontSize: 14,
+                          borderWidth: 1,
+                          borderColor: 'rgba(255,255,255,0.1)'
+                        }}
+                      />
+                      <Text style={{color: chosenSource ? '#34D399' : '#FBBF24', fontSize: 12}}>
+                        {chosenSource
+                          ? `已匹配书源：${chosenSource.bookSourceName}`
+                          : '尚未自动匹配到书源，请在下方手动选择对应书源'}
+                      </Text>
+                      {data.sources.length > 0 && (
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 8, paddingVertical: 4}}>
+                          {data.sources.map(s => {
+                            const active = chosenSource?.bookSourceUrl === s.bookSourceUrl;
+                            return (
+                              <Pressable
+                                key={s.bookSourceUrl}
+                                onPress={() => setBookUrlSourceId(s.bookSourceUrl)}
+                                style={[u.miniPill, active && u.miniPillActive]}
+                              >
+                                <Text style={[u.miniPillText, active && {color: '#fff'}]}>{s.bookSourceName}</Text>
+                              </Pressable>
+                            );
+                          })}
+                        </ScrollView>
+                      )}
+                      <View style={u.rowWrap}>
+                        <Pressable
+                          disabled={busy || !bookUrlInput.trim()}
+                          onPress={() => {
+                            const url = bookUrlInput.trim();
+                            close();
+                            p.onAddBookByUrl?.(url, chosenSource);
+                          }}
+                          style={[u.greenBtn, (!bookUrlInput.trim() || busy) && {opacity: 0.5}]}
+                        >
+                          <Text style={u.greenBtnText}>解析并加入书架</Text>
+                        </Pressable>
+                        {chosenSource && p.onVerifySource && (
+                          <Pressable
+                            onPress={() => {
+                              close();
+                              p.onVerifySource({...chosenSource, bookSourceUrl: bookUrlInput.trim() || chosenSource.bookSourceUrl});
+                            }}
+                            style={u.ghostBtn}
+                          >
+                            <Text style={u.ghostBtnText}>🌐 先打开网页验证</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
+                  </View>
+                );
+              })()}
               {sheet === '书源校验' && (
                 <SourceCheck
                   sources={data.sources}

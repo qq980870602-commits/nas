@@ -542,3 +542,115 @@ test('正文自愈与目录正序去重：XPath 等待选择器、放宽 /p->//p
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('笔说阁与手动网页验证会话：Cloudflare 拦截带 challengeUrl、验证后复用 WebView 会话并恢复正序目录', async () => {
+  const {
+    clearVerifiedWebViewOrigins,
+    configureDynamicHtmlRenderer,
+    isCloudflareChallengeError,
+    isCloudflareChallengeHtml,
+    isOriginWebViewVerified,
+    markOriginWebViewVerified,
+    siteRootForUrl
+  } = await import('../src/web-extract.mjs');
+
+  assert.equal(isCloudflareChallengeHtml('<title>Just a moment...</title><div>cf_chl_opt</div>'), true);
+  assert.equal(isCloudflareChallengeHtml('<title>正常小说</title><script src="https://static.cloudflareinsights.com/beacon.min.js"></script>'), false);
+  assert.equal(siteRootForUrl('https://m.biqugexs9.com/search.php'), 'biqugexs9.com');
+  assert.equal(siteRootForUrl('https://www.biqugexs9.com/175_175436/'), 'biqugexs9.com');
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(403, {'Content-Type': 'text/html; charset=utf-8'});
+    res.end('<html><head><title>Just a moment...</title></head><body>challenges.cloudflare.com</body></html>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const src = {
+    bookSourceName: '笔说阁',
+    bookSourceUrl: base,
+    searchUrl: `${base}/search.php,{'method':'POST','body':'keyword={{key}}'}`,
+    ruleSearch: {
+      bookList: 'class.bookbox',
+      name: 'class.bookname.0@tag.a.0@text',
+      author: 'class.author.0@text##作者：',
+      bookUrl: 'tag.a.0@href'
+    },
+    ruleBookInfo: {
+      name: "//meta[@property='og:novel:book_name']/@content",
+      author: "//meta[@property='og:novel:author']/@content"
+    },
+    ruleToc: {
+      chapterList: 'id.list.0@tag.dd',
+      chapterName: 'tag.a.0@text',
+      chapterUrl: 'tag.a.0@href'
+    },
+    ruleContent: {
+      content: 'id.content.0@textNodes'
+    }
+  };
+  try {
+    clearVerifiedWebViewOrigins();
+    let caught = null;
+    try {
+      await search(src, '律师');
+    } catch (e) {
+      caught = e;
+    }
+    assert.equal(isCloudflareChallengeError(caught), true);
+    assert.equal(caught.challengeUrl, `${base}/search.php`);
+
+    // 模拟用户在可见弹窗手动完成验证后，切换至 WebView 共享会话
+    markOriginWebViewVerified(`${base}/175_175436/`);
+    assert.equal(isOriginWebViewVerified(`${base}/search.php`), true);
+
+    const calls = [];
+    configureDynamicHtmlRenderer(async (url, opts) => {
+      calls.push({url, method: opts.method || 'GET', body: opts.body || ''});
+      if (url.endsWith('/search.php')) {
+        return {
+          finalUrl: url,
+          html: '<div class="bookbox"><a href="/175_175436/"><h4 class="bookname"><a href="/175_175436/">律师：从合法报复出轨开始！</a></h4></a><div class="author">作者：青衫仗剑行天涯</div></div>'
+        };
+      }
+      if (url.endsWith('/175_175436/')) {
+        // 顶部最新 2 章 + 底部正序 1..3 章，验证自动归位正序
+        return {
+          finalUrl: url,
+          html: '<head><meta property="og:novel:book_name" content="律师：从合法报复出轨开始！"/><meta property="og:novel:author" content="青衫仗剑行天涯"/></head>' +
+            '<div id="list"><dl><dt>最新</dt><dd><a href="/175_175436/3.html">第3章</a></dd><dd><a href="/175_175436/2.html">第2章</a></dd>' +
+            '<dt>正文</dt><dd><a href="/175_175436/1.html">第1章</a></dd><dd><a href="/175_175436/2.html">第2章</a></dd><dd><a href="/175_175436/3.html">第3章</a></dd></dl></div>'
+        };
+      }
+      if (url.endsWith('/1.html')) {
+        return {finalUrl: url, html: '<div id="content">第一段正文。<br/><br/>第二段正文。</div>'};
+      }
+      if (url.endsWith('/expired.html')) {
+        return {finalUrl: url, html: '<title>Just a moment...</title><div>cf-turnstile</div>'};
+      }
+      return '';
+    });
+
+    const books = await search(src, '律师');
+    assert.equal(books.length, 1);
+    assert.equal(books[0].title, '律师：从合法报复出轨开始！');
+    assert.equal(calls[0].method, 'POST');
+    assert.match(calls[0].body, /keyword=/);
+
+    const chaps = await catalog(src, books[0]);
+    assert.deepEqual(chaps.map(c => c.title), ['第1章', '第2章', '第3章']);
+
+    const body = await chapterText(src, chaps[0]);
+    assert.match(body, /第一段正文/);
+    assert.match(body, /第二段正文/);
+
+    // 若验证过期再次遇到 Cloudflare 挑战页，必须立刻中止报错，绝不静默绕过
+    await assert.rejects(
+      () => chapterText(src, {title: '过期章', url: `${base}/expired.html`}),
+      err => isCloudflareChallengeError(err)
+    );
+  } finally {
+    configureDynamicHtmlRenderer(null);
+    clearVerifiedWebViewOrigins();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

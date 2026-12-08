@@ -1,7 +1,7 @@
-// Lightweight queue & bridge for rendering JS-driven book pages in a real native WebView
-// when static HTML fetch returns an empty skeleton (e.g. ShuhaiGe / book.washai.net).
+// Lightweight queue & bridge for rendering JS-driven or user-verified book pages in a real native WebView.
 
 let renderer = null;
+const verifiedSiteRoots = new Set();
 
 export function configureDynamicHtmlRenderer(fn) {
   renderer = typeof fn === 'function' ? fn : null;
@@ -14,6 +14,68 @@ export function hasDynamicHtmlRenderer() {
 export async function renderDynamicHtml(url, options = {}) {
   if (!renderer) return null;
   return renderer(url, options);
+}
+
+export function isCloudflareChallengeHtml(html = '') {
+  const s = String(html || '');
+  if (!s) return false;
+  if (/challenges\.cloudflare\.com|cf_chl_opt|cf-challenge|cf-turnstile|Checking your browser before accessing/i.test(s)) {
+    return true;
+  }
+  if (/<title[^>]*>\s*(?:Just a moment|Attention Required!?\s*\|\s*Cloudflare|请稍候)[\s\S]*?<\/title>/i.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+export function createCloudflareChallengeError(url = '', status = 403) {
+  const err = new Error(
+    `该站点触发了 Cloudflare 人机验证（HTTP ${status}），请点击「打开网页验证」在页面中手动完成验证后重试`
+  );
+  err.code = 'CLOUDFLARE_CHALLENGE';
+  err.challengeUrl = String(url || '');
+  err.status = status;
+  return err;
+}
+
+export function isCloudflareChallengeError(err) {
+  return !!(err && (err.code === 'CLOUDFLARE_CHALLENGE' || /Cloudflare 人机验证/.test(String(err.message || ''))));
+}
+
+const MULTI_PART_TLDS = new Set([
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+  'co.uk', 'org.uk', 'co.jp', 'com.tw', 'com.hk', 'com.au'
+]);
+
+export function siteRootForUrl(rawUrl = '') {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (!host || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host === 'localhost') return host;
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join('.');
+    if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return lastTwo;
+  } catch {
+    return '';
+  }
+}
+
+export function markOriginWebViewVerified(rawUrl = '') {
+  const root = siteRootForUrl(rawUrl);
+  if (root) verifiedSiteRoots.add(root);
+  return root;
+}
+
+export function isOriginWebViewVerified(rawUrl = '') {
+  const root = siteRootForUrl(rawUrl);
+  return !!root && verifiedSiteRoots.has(root);
+}
+
+export function clearVerifiedWebViewOrigins() {
+  verifiedSiteRoots.clear();
 }
 
 function xpathToWaitCss(raw) {

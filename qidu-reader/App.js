@@ -5,6 +5,8 @@ import {APP_VERSION, APP_VERSION_CODE, checkAppUpdate} from './src/app-update.mj
 import {applySourceSwitch} from './src/source-switch.mjs';
 import {cleanAndRankSearchResults, normalizeSearchText} from './src/search-filter.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
+import SourceVerifyModal from './src/SourceVerifyModal.jsx';
+import {isCloudflareChallengeError, siteRootForUrl} from './src/web-extract.mjs';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
 import {createChapterCache} from './src/chapter-cache.mjs';
@@ -165,6 +167,8 @@ function ReaderApp() {
   const [shelfRefreshing,setShelfRefreshing]=useState(false);
   const [shelfNote,setShelfNote]=useState('');
   const [chapterLoadError,setChapterLoadError]=useState('');
+  const [chapterChallengeUrl,setChapterChallengeUrl]=useState('');
+  const [verifyTarget,setVerifyTarget]=useState(null);
   const [endPrompt,setEndPrompt]=useState(null);
   const autoHealMap=useRef(new Map());
   const endCheckBusyRef=useRef(false);
@@ -317,6 +321,7 @@ function ReaderApp() {
   useEffect(()=>{const listener=AppState.addEventListener('change',state=>setReadingActive(state==='active'));return()=>listener.remove();},[]);
   useEffect(()=>{
     setChapterLoadError('');
+    setChapterChallengeUrl('');
     const target=dataRef.current.books.find(item=>item.id===bookId);if(!ready||!readingActive||!target?.source)return;
     let active=true, prefetchTimer=null;
     const isDhl = isDahuilang(resolveBookSource(target) || target.source);
@@ -324,6 +329,7 @@ function ReaderApp() {
       .then(()=>{
         if(!active)return;
         setChapterLoadError('');
+        setChapterChallengeUrl('');
         // Wait briefly before background prefetch so jumping straight to the latest chapter won't trigger rate limits on chapter 1..100.
         prefetchTimer = setTimeout(() => {
           if (!active) return;
@@ -336,7 +342,12 @@ function ReaderApp() {
           });
         }, 1500);
       })
-      .catch(error=>{if(active){setChapterLoadError(error.message||String(error));}});
+      .catch(error=>{
+        if(active){
+          setChapterLoadError(error.message||String(error));
+          if (isCloudflareChallengeError(error) && error.challengeUrl) setChapterChallengeUrl(error.challengeUrl);
+        }
+      });
     return()=>{active=false;if(prefetchTimer)clearTimeout(prefetchTimer);cacheRef.current.cancel();};
   },[ready,readingActive,bookId,book?.index,book?.chapters.length,book?.source?.bookSourceUrl,book?.originUrl,book?.source?.dahuilang?.server,book?.source?.dahuilang?.sessionVersion,settings.prefetch]);
   const run = async action => {
@@ -345,7 +356,25 @@ function ReaderApp() {
     try {
       await action();
     } catch (e) {
-      Alert.alert('未能完成', e.message || String(e));
+      if (Platform.OS !== 'web' && isCloudflareChallengeError(e) && e.challengeUrl) {
+        Alert.alert(
+          '需要完成网页人机验证',
+          '该站点开启了 Cloudflare 人机验证，后台无法直接读取。\n\n您可以在内置网页窗口中亲自点开完成验证，看到正常小说页面后返回即可继续。',
+          [
+            {text: '取消', style: 'cancel'},
+            {
+              text: '打开网页验证',
+              onPress: () => setVerifyTarget({
+                url: e.challengeUrl,
+                title: '网页手动验证',
+                retry: () => run(action)
+              })
+            }
+          ]
+        );
+      } else {
+        Alert.alert('未能完成', e.message || String(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -612,6 +641,7 @@ function ReaderApp() {
     setToolbarVisible(settings.readerStyle!=='极简');lastParagraph.current=0;
     setCatalogNote('');
     setChapterLoadError('');
+    setChapterChallengeUrl('');
     setEndPrompt(null);
     updateBook(b.id, {
       lastRead: Date.now(),index:b.index,progress:b.progress||0,newChaptersCount:0
@@ -620,10 +650,12 @@ function ReaderApp() {
   };
   const loadChapter = async (b,index) => {
     setChapterLoadError('');
+    setChapterChallengeUrl('');
     try {
       return await cacheRef.current.ensure(b.id,index,{force:true});
     } catch (e) {
       setChapterLoadError(e.message || String(e));
+      if (isCloudflareChallengeError(e) && e.challengeUrl) setChapterChallengeUrl(e.challengeUrl);
       throw e;
     }
   };
@@ -697,14 +729,19 @@ function ReaderApp() {
   const commitAddOnline = async (item, resolved, readNow, startIndex, knownChapters) => {
     let info = item;
     if (!item.infoFetchedAt || Date.now() - item.infoFetchedAt > 300000) {
-      try { info = await bookInfo(resolved, item); } catch {}
+      try { info = await bookInfo(resolved, item); } catch (err) {
+        if (isCloudflareChallengeError(err)) throw err;
+      }
     }
     const chapters = knownChapters?.length ? knownChapters.map(c => ({...c})) : await catalog(resolved, info);
     if (!chapters.length) throw new Error('未能获取到该书目录，请检查书源规则或稍后重试');
+    const fallbackTitle = (() => {
+      try { return decodeURIComponent(new URL(item.url).pathname.replace(/\/+$/, '').split('/').pop() || '未命名书籍'); } catch { return '未命名书籍'; }
+    })();
     const b = {
       ...metadataPatch(info),
       id: String(Date.now()) + '-' + Math.floor(Math.random() * 1000),
-      title: info.title || item.title,
+      title: info.title || item.title || fallbackTitle,
       author: info.author || item.author || '',
       source: resolved,
       originUrl: item.url,
@@ -770,6 +807,26 @@ function ReaderApp() {
       return;
     }
     await commitAddOnline(item, resolved, readNow, startIndex, knownChapters);
+  });
+
+  const addBookByUrl = (rawUrl, selectedSource) => run(async () => {
+    const cleanUrl = String(rawUrl || '').trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) throw new Error('请输入以 http:// 或 https:// 开头的书籍详情页网址');
+    const targetRoot = siteRootForUrl(cleanUrl);
+    const matched = selectedSource
+      || dataRef.current.sources.find(s => siteRootForUrl(s.bookSourceUrl) === targetRoot)
+      || dataRef.current.sources.find(s => {
+        try { return cleanUrl.includes(new URL(s.bookSourceUrl).hostname); } catch { return false; }
+      });
+    if (!matched) {
+      throw new Error('未在已导入书源中找到匹配该网址的书源，请先导入对应书源或在下方手动选择书源');
+    }
+    const existing = dataRef.current.books.find(b => b.originUrl === cleanUrl && b.source?.bookSourceUrl === matched.bookSourceUrl);
+    if (existing) {
+      openBook(existing);
+      return;
+    }
+    await commitAddOnline({title: '', author: '', url: cleanUrl}, matched, true);
   });
   const importTts=text=>run(async()=>{const imported=parseTtsSources(text);updateSettings({ttsSources:[...(settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported]});Alert.alert('已导入朗读源',imported.length+' 个');});
   const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await FS.readAsStringAsync(result.assets[0].uri));updateSettings({ttsSources:[...(settings.ttsSources||[]),...imported]});});
@@ -870,6 +927,19 @@ function ReaderApp() {
       onClose={() => setUpdateSheetOpen(false)}
     />
   );
+  const verifySheet = (
+    <SourceVerifyModal
+      visible={!!verifyTarget}
+      url={verifyTarget?.url || ''}
+      title={verifyTarget?.title || '网页手动验证'}
+      onClose={() => setVerifyTarget(null)}
+      onVerified={() => {
+        const retryFn = verifyTarget?.retry;
+        setVerifyTarget(null);
+        if (typeof retryFn === 'function') setTimeout(() => retryFn(), 260);
+      }}
+    />
+  );
   const switchSheet = (
     <SourceSwitchSheet
       visible={!!switchTarget}
@@ -941,9 +1011,16 @@ function ReaderApp() {
         <View style={s.chapterErrCard}>
           <Text style={s.chapterErrTitle}>本章加载失败：{chapterLoadError}</Text>
           <View style={s.row}>
+            {!!chapterChallengeUrl && Platform.OS !== 'web' && (
+              <Button active onPress={() => setVerifyTarget({
+                url: chapterChallengeUrl,
+                title: `${book.source?.bookSourceName || '站点'} 网页手动验证`,
+                retry: () => run(() => loadChapter(dataRef.current.books.find(x => x.id === book.id) || book, book.index))
+              })}>🌐 打开网页验证</Button>
+            )}
             <Button onPress={() => run(() => loadChapter(book, book.index))}>↻ 重试本章</Button>
             {!!book.source && (
-              <Button active onPress={() => setSwitchTarget(book)}>⇄ 一键换源</Button>
+              <Button active={!chapterChallengeUrl} onPress={() => setSwitchTarget(book)}>⇄ 一键换源</Button>
             )}
             {!!book.source && (
               <Button onPress={() => run(async () => {
@@ -1068,14 +1145,18 @@ function ReaderApp() {
     />}
     <Modal visible={!!panel&&panel!=='目录'&&panel!=='段落批注'} animationType="slide" onRequestClose={() => setPanel(null)}><SafeAreaView style={s.root}><GlassSurface style={s.readerToolbar} prominent><Text style={s.heading}>{panel}</Text><Button onPress={() => setPanel(null)}>完成</Button></GlassSurface><ScrollView>{panel === '排版' ? settingView : book.chapters.map((c, i) => <TouchableOpacity disabled={busy} key={i} style={s.catalog} onPress={() => goChapter(i)}><Text style={{
                 color: i === book.index ? '#426B56' : '#333'
-              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView></SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
+              }}>{c.title}</Text></TouchableOpacity>)}</ScrollView></SafeAreaView></Modal></SafeAreaView>{detailSheet}{switchSheet}{updateSheet}{verifySheet}</AppearanceProvider>;
   }
   const updateDahuilangConfig = (selected, config) => setData(d => ({
     ...d,
     sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
     books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
   }));
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} onAddBookByUrl={addBookByUrl} onVerifySource={src => {
+    const verifyUrl = src?.bookSourceUrl || '';
+    if (!/^https?:\/\//i.test(verifyUrl)) { Alert.alert('无需验证', '该书源未配置网页地址'); return; }
+    setVerifyTarget({url: verifyUrl, title: `${src.bookSourceName || '书源'} 网页手动验证`});
+  }} shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {
       text: '移除',
@@ -1096,6 +1177,7 @@ function ReaderApp() {
         );
         const aggregated = [];
         const failedNames = [];
+        let firstCfErr = null;
         for (let i = 0; i < settled.length; i++) {
           const item = settled[i];
           if (item.status === 'fulfilled') {
@@ -1104,11 +1186,13 @@ function ReaderApp() {
             }
           } else {
             failedNames.push(data.sources[i].bookSourceName);
+            if (!firstCfErr && isCloudflareChallengeError(item.reason)) firstCfErr = item.reason;
           }
         }
         const ranked = cleanAndRankSearchResults(aggregated, targetKeyword);
         setResults(ranked.all);
         if (!ranked.all.length) {
+          if (firstCfErr && Platform.OS !== 'web') throw firstCfErr;
           Alert.alert('没有搜索结果', failedNames.length ? `已尝试全部 ${data.sources.length} 个书源，其中 ${failedNames.join('、')} 连接失败或暂不可用。` : '全部书源均未找到相关书籍，可尝试缩短关键词。');
         }
         return;
@@ -1136,7 +1220,7 @@ function ReaderApp() {
       });
       setBookId(b.id);
 
-    }} />{detailSheet}{switchSheet}{updateSheet}</AppearanceProvider>;
+    }} />{detailSheet}{switchSheet}{updateSheet}{verifySheet}</AppearanceProvider>;
 }
 const s = StyleSheet.create({
   root: {

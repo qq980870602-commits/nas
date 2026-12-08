@@ -5,7 +5,14 @@ import {assertRule, isSupportedTemplateRule, isSupportedXPath, jsonValues, parse
 import {isDahuilang, dahuilangClient} from './dahuilang.mjs';
 import {isSudugu, isShuhaiGe} from './source-types.mjs';
 import {suduguClient} from './sudugu.mjs';
-import {extractCssSelectorForWait, hasDynamicHtmlRenderer, renderDynamicHtml} from './web-extract.mjs';
+import {
+  createCloudflareChallengeError,
+  extractCssSelectorForWait,
+  hasDynamicHtmlRenderer,
+  isCloudflareChallengeHtml,
+  isOriginWebViewVerified,
+  renderDynamicHtml
+} from './web-extract.mjs';
 
 const SHUHAIGE_EXPLORE = [
   {title: '全部书库', url: '/book/bookclass.html?page={{page}}', group: '书海阁分类'},
@@ -564,8 +571,35 @@ function defaultUserAgentFor(url, source) {
   return MOBILE_UA;
 }
 
-async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body} = {}) {
+function normalizeRenderedResult(rendered, fallbackUrl) {
+  if (!rendered) return null;
+  if (typeof rendered === 'string') return {html: rendered, finalUrl: fallbackUrl};
+  if (typeof rendered === 'object' && typeof rendered.html === 'string') {
+    return {html: rendered.html, finalUrl: rendered.finalUrl || fallbackUrl};
+  }
+  return null;
+}
+
+async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body, waitSelector = ''} = {}) {
   if (!/^https?:\/\//.test(url)) throw new Error('仅支持 HTTP/HTTPS 地址');
+
+  // If the user has manually completed a web verification challenge for this site in the visible WebView,
+  // reuse the native WebView session (which holds the HttpOnly clearance cookie and matching TLS/UA).
+  if (isOriginWebViewVerified(url) && hasDynamicHtmlRenderer()) {
+    const rendered = normalizeRenderedResult(
+      await renderDynamicHtml(url, {method, body, headers: extraHeaders, waitSelector, userAgent: ''}),
+      url
+    );
+    if (rendered) {
+      if (isCloudflareChallengeHtml(rendered.html)) {
+        throw createCloudflareChallengeError(rendered.finalUrl || url, 403);
+      }
+      const parsed = context(rendered.html);
+      parsed.finalUrl = rendered.finalUrl || url;
+      return parsed;
+    }
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -588,13 +622,17 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) {
       let snippet = '';
-      try { snippet = (await response.text()).slice(0, 1200); } catch {}
-      if ((response.status === 403 || response.status === 503) && /Just a moment|challenges\.cloudflare|cf-challenge|turnstile/i.test(snippet)) {
-        throw new Error(`该站点触发了 Cloudflare 人机验证（HTTP ${response.status}），当前无法直接抓取，请切换其他免验证书源`);
+      try { snippet = (await response.text()).slice(0, 1600); } catch {}
+      if ((response.status === 403 || response.status === 503) && isCloudflareChallengeHtml(snippet)) {
+        throw createCloudflareChallengeError(response.url || url, response.status);
       }
       throw new Error('请求失败 HTTP ' + response.status);
     }
-    const parsed = context(await decodeResponseBody(response, source));
+    const text = await decodeResponseBody(response, source);
+    if (isCloudflareChallengeHtml(text)) {
+      throw createCloudflareChallengeError(response.url || url, 403);
+    }
+    const parsed = context(text);
     parsed.finalUrl = response.url || url;
     return parsed;
   } finally {
@@ -710,6 +748,7 @@ export async function search(source, keyword) {
 
 function extractChaptersFromCtx(ctx, r, pageUrl, source, seenChapters, outChapters) {
   let added = 0;
+  const pageSeen = new Set();
   for (const item of rows(ctx, r.chapterList, source)) {
     const title = first(item, r.chapterName, source);
     const rawHref = first(item, r.chapterUrl, source);
@@ -717,8 +756,20 @@ function extractChaptersFromCtx(ctx, r, pageUrl, source, seenChapters, outChapte
     const {url: cleanHref, webView} = stripUrlOptions(rawHref);
     if (!cleanHref) continue;
     const chapterUrl = absolute(cleanHref, pageUrl);
-    if (seenChapters.has(chapterUrl)) continue;
+    if (seenChapters.has(chapterUrl)) {
+      // Classic novel pages often put "最新9章" at the top of #list and repeat them in order at the bottom.
+      // When the same URL repeats within the SAME page, move the earlier preview entry to its canonical bottom slot.
+      if (pageSeen.has(chapterUrl)) {
+        const prevIdx = outChapters.findIndex(c => c.url === chapterUrl);
+        if (prevIdx >= 0) {
+          outChapters.splice(prevIdx, 1);
+          outChapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
+        }
+      }
+      continue;
+    }
     seenChapters.add(chapterUrl);
+    pageSeen.add(chapterUrl);
     outChapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
     added++;
   }
@@ -1015,12 +1066,13 @@ export async function catalog(source, book) {
   // Fallback 4: Dynamic JS-rendered catalog via native hidden WebView
   if (!chapters.length && hasDynamicHtmlRenderer() && firstCtx && 'html' in firstCtx) {
     try {
-      const ua = defaultUserAgentFor(firstPageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '';
-      const renderedHtml = await renderDynamicHtml(firstPageUrl, {userAgent: ua});
-      if (renderedHtml) {
-        const dynCtx = context(renderedHtml);
-        extractChaptersFromCtx(dynCtx, r, firstPageUrl, source, seenChapters, chapters);
-        if (!chapters.length) extractFallbackFollowingChapters(dynCtx, r, firstPageUrl, source, seenChapters, chapters);
+      const ua = isOriginWebViewVerified(firstPageUrl) ? '' : (defaultUserAgentFor(firstPageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '');
+      const rendered = normalizeRenderedResult(await renderDynamicHtml(firstPageUrl, {userAgent: ua}), firstPageUrl);
+      if (rendered && !isCloudflareChallengeHtml(rendered.html)) {
+        const dynCtx = context(rendered.html);
+        const eff = rendered.finalUrl || firstPageUrl;
+        extractChaptersFromCtx(dynCtx, r, eff, source, seenChapters, chapters);
+        if (!chapters.length) extractFallbackFollowingChapters(dynCtx, r, eff, source, seenChapters, chapters);
       }
     } catch {}
   }
@@ -1053,19 +1105,24 @@ export async function chapterText(source, chapter) {
 
     let ctx = null;
     let part = '';
-    const preferDynamic = (forceWebView || (origin && dynamicContentOrigins.has(origin))) && hasDynamicHtmlRenderer();
-    const dynamicUa = defaultUserAgentFor(pageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '';
+    const verifiedSession = isOriginWebViewVerified(pageUrl);
+    const preferDynamic = (forceWebView || verifiedSession || (origin && dynamicContentOrigins.has(origin))) && hasDynamicHtmlRenderer();
+    const dynamicUa = verifiedSession ? '' : (defaultUserAgentFor(pageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '');
 
     if (preferDynamic) {
-      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa});
-      if (renderedHtml) {
-        ctx = context(renderedHtml);
+      const rendered = normalizeRenderedResult(await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa}), pageUrl);
+      if (rendered) {
+        if (isCloudflareChallengeHtml(rendered.html)) {
+          throw createCloudflareChallengeError(rendered.finalUrl || pageUrl, 403);
+        }
+        ctx = context(rendered.html);
+        ctx.finalUrl = rendered.finalUrl || pageUrl;
         part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
         if (!part) part = extractFallbackContent(ctx, r.content, source);
       }
     }
 
-    if (!part) {
+    if (!part && !verifiedSession) {
       ctx = await load(pageUrl, source);
       part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
       if (!part) part = extractFallbackContent(ctx, r.content, source);
@@ -1073,9 +1130,13 @@ export async function chapterText(source, chapter) {
 
     // Fallback to real native WebView rendering when static HTML returns an empty JS skeleton (e.g. book.washai.net)
     if (!part && !preferDynamic && hasDynamicHtmlRenderer() && ctx && 'html' in ctx) {
-      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa});
-      if (renderedHtml) {
-        const dynamicCtx = context(renderedHtml);
+      const rendered = normalizeRenderedResult(await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa}), pageUrl);
+      if (rendered) {
+        if (isCloudflareChallengeHtml(rendered.html)) {
+          throw createCloudflareChallengeError(rendered.finalUrl || pageUrl, 403);
+        }
+        const dynamicCtx = context(rendered.html);
+        dynamicCtx.finalUrl = rendered.finalUrl || pageUrl;
         let dynamicPart = values(dynamicCtx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
         if (!dynamicPart) dynamicPart = extractFallbackContent(dynamicCtx, r.content, source);
         if (dynamicPart) {
