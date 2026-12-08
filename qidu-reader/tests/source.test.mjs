@@ -468,3 +468,77 @@ test('目录自愈：自动跟进折叠目录页并在 following:: 锚点变动�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('正文自愈与目录正序去重：XPath 等待选择器、放宽 /p->//p、容器兜底与顶部最新章归位', async () => {
+  const {extractCssSelectorForWait} = await import('../src/web-extract.mjs');
+  assert.equal(extractCssSelectorForWait('//article/p@text'), 'article p, article');
+  assert.equal(extractCssSelectorForWait('//div[@id="content"]//p@text'), '#content p, #content');
+  assert.equal(extractCssSelectorForWait('id.chaptercontent@text'), '#chaptercontent');
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/book/mixed-order') {
+      // 顶部倒序最新 3 章 + 下方正序 1..5 章，且标题不是 <h2>全部章节</h2>
+      res.end(
+        '<h1>国民律师</h1>' +
+        '<div class="latest"><a href="/read/5">第5章 宣判</a><a href="/read/4">第4章 辩论</a><a href="/read/3">第3章 举证</a></div>' +
+        '<div class="list"><a href="/read/1">第1章 受理</a><a href="/read/2">第2章 立案</a><a href="/read/3">第3章 举证</a><a href="/read/4">第4章 辩论</a><a href="/read/5">第5章 宣判</a></div>'
+      );
+    } else if (req.url === '/read/nested-p') {
+      res.end('<h1>第1章 受理</h1><article><div class="inner"><p>法庭内一片安静，所有人都在等待书记员宣读纪律。</p><p>徐德整理好卷宗，神色从容地走上辩护席。</p></div></article>');
+    } else if (req.url === '/read/br-only') {
+      res.end('<h1>第2章 立案</h1><article><h1>第2章 立案</h1>法官敲响法槌，宣布今日庭审正式开始。<br><br>原告代理律师率先起立发表起诉意见，情绪颇为激动。</article>');
+    } else if (req.url === '/read/alt-container') {
+      res.end(
+        '<header><nav><a href="/">首页</a><a href="/rank">榜单</a><a href="/shelf">书架</a></nav></header>' +
+        '<div id="chaptercontent">午后的阳光透过审判庭高大的落地窗洒在实木桌面上，灰尘在光柱里缓缓浮动。徐德翻开证据目录第三页，沉稳地指出对方提交的复印件缺少关键签章，依法不应采信。旁听席上顿时响起一阵低低的议论声。</div>'
+      );
+    } else if (req.url === '/read/tailwind-cluster') {
+      res.end(
+        '<header><p>顶部小标语</p></header>' +
+        '<section class="tw-a91x space-y-4">' +
+        '<p>庭审进入辩论阶段，公诉人重新梳理了案发当晚的时间线，并展示了关键的监控截图。</p>' +
+        '<p>徐德微微颔首，不急不缓地提出三点质疑：首先，监控录像存在十二分钟的剪辑空缺；其次，证人笔录前后矛盾。</p>' +
+        '<p>随着最后一份原始通话清单投射到大屏幕上，法庭内鸦雀无声，审判长神情凝重地记录下全部质证要点。</p>' +
+        '</section>'
+      );
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const source = {
+      bookSourceUrl: base,
+      ruleToc: {
+        chapterList: "//h2[contains(text(),'全部章节')]/following::a[contains(@href,'/read/')]",
+        chapterName: 'text',
+        chapterUrl: '@href'
+      },
+      ruleContent: {
+        content: '//article/p@text'
+      }
+    };
+    const chaps = await catalog(source, {url: base + '/book/mixed-order'});
+    assert.deepEqual(chaps.map(c => c.title), ['第1章 受理', '第2章 立案', '第3章 举证', '第4章 辩论', '第5章 宣判']);
+
+    const nestedBody = await chapterText(source, {title: '第1章 受理', url: base + '/read/nested-p'});
+    assert.match(nestedBody, /法庭内一片安静/);
+    assert.match(nestedBody, /徐德整理好卷宗/);
+
+    const brBody = await chapterText(source, {title: '第2章 立案', url: base + '/read/br-only'});
+    assert.match(brBody, /法官敲响法槌/);
+    assert.match(brBody, /原告代理律师率先起立/);
+
+    const altBody = await chapterText(source, {title: '第3章 举证', url: base + '/read/alt-container'});
+    assert.match(altBody, /午后的阳光透过审判庭/);
+    assert.match(altBody, /旁听席上顿时响起一阵低低的议论声/);
+
+    const clusterBody = await chapterText(source, {title: '第4章 辩论', url: base + '/read/tailwind-cluster'});
+    assert.match(clusterBody, /庭审进入辩论阶段/);
+    assert.match(clusterBody, /审判长神情凝重/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

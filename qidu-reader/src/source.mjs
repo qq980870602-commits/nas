@@ -575,7 +575,15 @@ async function load(url, source, {method = 'GET', headers: extraHeaders = {}, bo
     } else if (source.header && typeof source.header === 'object') {
       baseHeaders = source.header;
     }
-    const headers = {'User-Agent': defaultUserAgentFor(url, source), ...baseHeaders, ...extraHeaders};
+    const defaultReferer = (() => {
+      try { return new URL(url).origin + '/'; } catch { return ''; }
+    })();
+    const headers = {
+      'User-Agent': defaultUserAgentFor(url, source),
+      ...(defaultReferer ? {Referer: defaultReferer} : {}),
+      ...baseHeaders,
+      ...extraHeaders
+    };
     const response = await fetch(url, {method, headers, body, signal: controller.signal});
     if (response.status === 429) throw new Error('站点请求过于频繁（HTTP 429），请稍等几秒再试');
     if (!response.ok) {
@@ -741,7 +749,31 @@ function extractFallbackFollowingChapters(ctx, r, pageUrl, source, seenChapters,
   const fallbackRule = '//' + tailMatch[1].trim();
   let added = 0;
   try {
-    const items = rows(ctx, fallbackRule, source);
+    let items = rows(ctx, fallbackRule, source);
+    if (!items.length) return 0;
+
+    // Try to locate a heading/section anchor such as "全部章节 / 章节目录 / 正文卷" even if its tag changed
+    const allNodes = walkDescendants(ctx.html);
+    const nodePos = new Map();
+    allNodes.forEach((n, idx) => nodePos.set(n, idx));
+    const anchorKeywordMatch = /contains\(\s*(?:text\(\)|\.)\s*,\s*['"]([^'"]+)['"]\s*\)/.exec(rawList);
+    const anchorKeyword = anchorKeywordMatch ? anchorKeywordMatch[1].trim() : '';
+    let anchorIdx = -1;
+    for (let i = 0; i < allNodes.length; i++) {
+      const n = allNodes[i];
+      if (!/^(?:h[1-6]|div|span|p|dt|section|header|strong|b)$/i.test(n.name || '')) continue;
+      if (n.name === 'a') continue;
+      const txt = normalizeSpace(textContent(n));
+      if (!txt || txt.length > 32) continue;
+      if ((anchorKeyword && txt.includes(anchorKeyword)) || /^(?:全部章节|全部目录|章节列表|章节目录|完整目录|正文卷|正文目录)/.test(txt)) {
+        anchorIdx = i;
+      }
+    }
+    if (anchorIdx >= 0) {
+      const afterAnchor = items.filter(it => (nodePos.get(it?.html) ?? -1) > anchorIdx);
+      if (afterAnchor.length >= 3) items = afterAnchor;
+    }
+
     for (const item of items) {
       const title = safeFirst(item, r.chapterName, source);
       const rawHref = safeFirst(item, r.chapterUrl, source);
@@ -751,13 +783,148 @@ function extractFallbackFollowingChapters(ctx, r, pageUrl, source, seenChapters,
       if (!cleanHref) continue;
       let chapterUrl;
       try { chapterUrl = absolute(cleanHref, pageUrl); } catch { continue; }
-      if (seenChapters.has(chapterUrl)) continue;
-      seenChapters.add(chapterUrl);
+      // If a chapter URL appeared earlier in a top "最新章节" preview list and reappears here in the full ordered list,
+      // move it to this later canonical position so the TOC stays in proper reading order (Ch.1 -> latest).
+      if (seenChapters.has(chapterUrl)) {
+        const prevIdx = outChapters.findIndex(c => c.url === chapterUrl);
+        if (prevIdx >= 0) outChapters.splice(prevIdx, 1);
+      } else {
+        seenChapters.add(chapterUrl);
+        added++;
+      }
       outChapters.push(webView ? {title, url: chapterUrl, webView: true} : {title, url: chapterUrl});
-      added++;
     }
   } catch {}
   return added;
+}
+
+const FALLBACK_CONTENT_SELECTORS = [
+  'article',
+  '#content',
+  '#chaptercontent',
+  '#chapter-content',
+  '#booktxt',
+  '#nr',
+  '#nr1',
+  '#txt',
+  '#TextContent',
+  '.read-content',
+  '.chapter-content',
+  '.chapter_content',
+  '.txtnav',
+  '.showtxt',
+  '.readArea',
+  '.novel-content',
+  '.prose',
+  '.content'
+];
+
+function cleanNodeToParagraphs(node) {
+  if (!node) return '';
+  const raw = getInnerHTML(node);
+  if (!raw) return '';
+  const stripped = raw
+    .replace(/<(script|style|noscript|nav|header|footer|aside|form|button|h1)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const plain = htmlToPlainParagraphs(stripped);
+  if (!plain) return '';
+  const compactTotal = plain.replace(/\s+/g, '').length;
+  if (!compactTotal) return '';
+  // Reject link-heavy navigation/catalog blocks
+  const doc = parseDocument(stripped);
+  let linkChars = 0;
+  for (const a of selectAll('a', doc)) {
+    linkChars += normalizeSpace(textContent(a)).replace(/\s+/g, '').length;
+  }
+  if (linkChars / compactTotal > 0.45) return '';
+  return plain;
+}
+
+function isLikelyNovelBody(text, minLen = 60) {
+  const compact = String(text || '').replace(/\s+/g, '');
+  if (compact.length < minLen) return false;
+  if (/[，。！？、“”：；]/.test(compact)) return true;
+  return compact.length >= 120;
+}
+
+function extractFallbackContent(ctx, rawRule, source = null) {
+  if (!ctx || !('html' in ctx)) return '';
+  const firstBranch = String(rawRule || '').split('||')[0].split('##')[0].trim();
+
+  // Strategy 1: Relax direct-child XPath like "//article/p@text" -> "//article//p@text"
+  if (/^@XPath:|^\/\//i.test(firstBranch)) {
+    const directChildTail = /^([\s\S]*?[^/])\/([a-zA-Z0-9_]+(?:\[[^\]]+\])?)(@(?:text|textNodes|ownText|html))?$/i.exec(firstBranch);
+    if (directChildTail) {
+      const relaxed = `${directChildTail[1]}//${directChildTail[2]}${directChildTail[3] || ''}`;
+      try {
+        const relaxedPart = values(ctx, relaxed, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        if (relaxedPart && relaxedPart.replace(/\s+/g, '').length >= 16) return relaxedPart;
+      } catch {}
+    }
+
+    // Strategy 2: Extract cleaned text from the parent XPath container (e.g. "//article/p@text" -> "//article")
+    const containerMatch = /^([\s\S]*?)(?:\/\/?)(?:p|div|span)(?:\[[^\]]+\])?(?:@(?:text|textNodes|ownText|html))?$/i.exec(firstBranch);
+    if (containerMatch && containerMatch[1] && /^@XPath:|^\/\//i.test(containerMatch[1])) {
+      try {
+        const containers = rows(ctx, containerMatch[1], source);
+        let bestParent = '';
+        for (const c of containers) {
+          const text = cleanNodeToParagraphs(c?.html);
+          if (text.length > bestParent.length) bestParent = text;
+        }
+        if (isLikelyNovelBody(bestParent, 20)) return bestParent;
+      } catch {}
+    }
+  }
+
+  // Strategy 3: Semantic novel body container fallback (strict length + punctuation guard so empty JS skeletons still trigger WebView)
+  let best = '';
+  for (const sel of FALLBACK_CONTENT_SELECTORS) {
+    let nodes = [];
+    try { nodes = selectAll(sel, ctx.html); } catch { continue; }
+    for (const node of nodes) {
+      const text = cleanNodeToParagraphs(node);
+      if (isLikelyNovelBody(text, 60) && text.length > best.length) best = text;
+    }
+  }
+  if (best) return best;
+
+  try {
+    for (const node of selectAll('main', ctx.html)) {
+      const text = cleanNodeToParagraphs(node);
+      if (isLikelyNovelBody(text, 80) && text.length > best.length) best = text;
+    }
+  } catch {}
+  if (best) return best;
+
+  // Strategy 4: Cluster <p> paragraphs by parent container (handles Tailwind / hashed class names)
+  try {
+    const groups = new Map();
+    for (const p of selectAll('p', ctx.html)) {
+      let cur = p.parent;
+      let inChrome = false;
+      while (cur) {
+        if (/^(?:header|footer|nav|aside|form)$/i.test(cur.name || '')) { inChrome = true; break; }
+        cur = cur.parent;
+      }
+      if (inChrome || !p.parent) continue;
+      const txt = normalizeSpace(textContent(p));
+      if (!txt || txt.length < 4) continue;
+      const linkChars = selectAll('a', p).reduce((sum, a) => sum + normalizeSpace(textContent(a)).replace(/\s+/g, '').length, 0);
+      if (linkChars / Math.max(1, txt.replace(/\s+/g, '').length) > 0.5) continue;
+      const arr = groups.get(p.parent) || [];
+      arr.push(txt);
+      groups.set(p.parent, arr);
+    }
+    let bestCluster = '';
+    for (const paras of groups.values()) {
+      if (paras.length < 3) continue;
+      const joined = paras.join('\n\n');
+      if (isLikelyNovelBody(joined, 100) && joined.length > bestCluster.length) bestCluster = joined;
+    }
+    if (bestCluster) return bestCluster;
+  } catch {}
+  return '';
 }
 
 export async function catalog(source, book) {
@@ -848,7 +1015,8 @@ export async function catalog(source, book) {
   // Fallback 4: Dynamic JS-rendered catalog via native hidden WebView
   if (!chapters.length && hasDynamicHtmlRenderer() && firstCtx && 'html' in firstCtx) {
     try {
-      const renderedHtml = await renderDynamicHtml(firstPageUrl, {});
+      const ua = defaultUserAgentFor(firstPageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '';
+      const renderedHtml = await renderDynamicHtml(firstPageUrl, {userAgent: ua});
       if (renderedHtml) {
         const dynCtx = context(renderedHtml);
         extractChaptersFromCtx(dynCtx, r, firstPageUrl, source, seenChapters, chapters);
@@ -886,26 +1054,30 @@ export async function chapterText(source, chapter) {
     let ctx = null;
     let part = '';
     const preferDynamic = (forceWebView || (origin && dynamicContentOrigins.has(origin))) && hasDynamicHtmlRenderer();
+    const dynamicUa = defaultUserAgentFor(pageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '';
 
     if (preferDynamic) {
-      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
+      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa});
       if (renderedHtml) {
         ctx = context(renderedHtml);
         part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        if (!part) part = extractFallbackContent(ctx, r.content, source);
       }
     }
 
     if (!part) {
       ctx = await load(pageUrl, source);
       part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      if (!part) part = extractFallbackContent(ctx, r.content, source);
     }
 
     // Fallback to real native WebView rendering when static HTML returns an empty JS skeleton (e.g. book.washai.net)
     if (!part && !preferDynamic && hasDynamicHtmlRenderer() && ctx && 'html' in ctx) {
-      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector});
+      const renderedHtml = await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa});
       if (renderedHtml) {
         const dynamicCtx = context(renderedHtml);
-        const dynamicPart = values(dynamicCtx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        let dynamicPart = values(dynamicCtx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+        if (!dynamicPart) dynamicPart = extractFallbackContent(dynamicCtx, r.content, source);
         if (dynamicPart) {
           ctx = dynamicCtx;
           part = dynamicPart;

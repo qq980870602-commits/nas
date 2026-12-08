@@ -39,9 +39,9 @@ export default function WebPageExtractor() {
       configureDynamicHtmlRenderer(null);
       return;
     }
-    configureDynamicHtmlRenderer((url, {waitSelector = '', timeout = 14000} = {}) => {
+    configureDynamicHtmlRenderer((url, {waitSelector = '', timeout = 14000, userAgent = ''} = {}) => {
       return new Promise((resolve, reject) => {
-        const entry = {id: Date.now() + '-' + Math.random(), url, waitSelector, timeout, resolve, reject};
+        const entry = {id: Date.now() + '-' + Math.random(), url, waitSelector, timeout, userAgent, resolve, reject};
         if (activeRef.current) queueRef.current.push(entry);
         else startJob(entry);
       });
@@ -100,6 +100,7 @@ export default function WebPageExtractor() {
       <WebView
         key={job.id}
         source={{uri: job.url}}
+        userAgent={job.userAgent || undefined}
         javaScriptEnabled
         domStorageEnabled
         sharedCookiesEnabled
