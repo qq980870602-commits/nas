@@ -576,7 +576,7 @@ export default function Home(p) {
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (canDiscover || /^https?:\/\//i.test(String(x.bookSourceUrl || ''))) setTab('发现');
+                          if (canDiscover) setTab('发现');
                           else openSearchTab(x);
                         }}
                         onLongPress={() => (isDhl ? openDhlConsole(x) : openSourceMenu(x))}
@@ -613,14 +613,14 @@ export default function Home(p) {
                     const canDiscover = hasDiscovery(x);
                     const routeLabel = isDhl
                       ? (() => { try { return dahuilangLineLabel(dahuilangConfig(x).server); } catch { return '待选线'; } })()
-                      : (canDiscover ? '分类发现' : (/^https?:\/\//i.test(String(x.bookSourceUrl || '')) ? '原站发现' : ''));
+                      : (canDiscover ? '支持发现页' : '');
                     return (
                       <Pressable
                         key={x.bookSourceUrl}
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (canDiscover || /^https?:\/\//i.test(String(x.bookSourceUrl || ''))) setTab('发现');
+                          if (canDiscover) setTab('发现');
                           else openSearchTab(x);
                         }}
                         style={u.sourceListCard}
@@ -672,7 +672,6 @@ export default function Home(p) {
               onBack={() => setTab('书源')}
               onOpenSearch={openSearchTab}
               onVerifySource={p.onVerifySource}
-              onAddBookByUrl={p.onAddBookByUrl}
               onSwitchServer={(target, server) => {
                 if (p.onUpdateDahuilangConfig) {
                   p.onUpdateDahuilangConfig(target, {...(target.dahuilang || {}), server});
@@ -694,7 +693,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.10</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.11</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -758,11 +757,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.10'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.11'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.10" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.11" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -771,11 +770,15 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>搜索</Text>
-                {source && isDahuilang(source) && (
+                {source && isDahuilang(source) ? (
                   <Pressable onPress={() => openDhlConsole(source)} style={u.groupPill}>
                     <Text style={u.groupPillText}>⚙ 登录与线路</Text>
                   </Pressable>
-                )}
+                ) : (!isAllSourcesMode && source && p.onVerifySource && /^https?:\/\//i.test(String(source.bookSourceUrl || ''))) ? (
+                  <Pressable onPress={() => p.onVerifySource(source)} style={u.groupPill}>
+                    <Text style={u.groupPillText}>🌐 网页验证</Text>
+                  </Pressable>
+                ) : null}
               </View>
 
               <View style={u.searchBar}>

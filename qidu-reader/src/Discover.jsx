@@ -1,11 +1,10 @@
 import SafeAreaView from './SafeScreen.jsx';
 import {ThemeText as Text} from './Glass.jsx';
 import React, {useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, Image, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, TextInput, View} from 'react-native';
-import {WebView} from 'react-native-webview';
+import {ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {dahuilangConfig, dahuilangLineLabel, dahuilangServers, isDahuilang, resetDahuilangRouteCache} from './dahuilang.mjs';
 import {hasDiscovery} from './source.mjs';
-import {isOriginWebViewVerified, markOriginWebViewVerified} from './web-extract.mjs';
+import {isOriginWebViewVerified} from './web-extract.mjs';
 import {discoveryClient} from './discovery-client.mjs';
 import {discoveryHomeSections} from './discovery-home.mjs';
 import BookDetails from './BookDetails.jsx';
@@ -56,12 +55,11 @@ export default function Discover({
   onOpenSearch,
   onSwitchServer,
   onVerifySource,
-  onAddBookByUrl,
   busy: appBusy,
   client = discoveryClient,
   selectedSourceId
 }) {
-  const supported = sources.filter(item => hasDiscovery(item) || /^https?:\/\//i.test(String(item?.bookSourceUrl || '')));
+  const supported = sources.filter(item => hasDiscovery(item));
   const [sourceId, setSourceId] = useState(selectedSourceId || supported[0]?.bookSourceUrl || '');
   useEffect(() => {
     if (selectedSourceId) setSourceId(selectedSourceId);
@@ -69,7 +67,6 @@ export default function Discover({
 
   const source = supported.find(x => x.bookSourceUrl === sourceId) || supported[0];
   const isDhl = isDahuilang(source);
-  const hasNativeCategories = hasDiscovery(source);
   const server = isDhl ? (() => { try { return dahuilangConfig(source).server; } catch { return ''; } })() : '';
   const servers = isDhl ? dahuilangServers(source) : [];
   const initialPlatform = source?.dahuilang?.platform;
@@ -90,12 +87,6 @@ export default function Discover({
   const [categoryError, setCategoryError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [verifyTick, setVerifyTick] = useState(0);
-
-  const webRef = useRef(null);
-  const [webUrl, setWebUrl] = useState(source?.bookSourceUrl || '');
-  const [webCanGoBack, setWebCanGoBack] = useState(false);
-  const [webLoading, setWebLoading] = useState(false);
-  const [showComment, setShowComment] = useState(false);
 
   const [filters, setFilters] = useState(false);
   const [serverPicker, setServerPicker] = useState(false);
@@ -155,10 +146,7 @@ export default function Discover({
     setEntry(null);
     setDetail(null);
     setCategoryError('');
-    setShowComment(false);
-    setWebUrl(source?.bookSourceUrl || '');
-    setWebCanGoBack(false);
-    if (!source || !hasNativeCategories) { setCategoryBusy(false); return; }
+    if (!source) { setCategoryBusy(false); return; }
     setCategoryBusy(true);
     client.discoveryCategories(source, {platform, channel}).then(items => {
       if (ticket !== epoch.current) return;
@@ -226,16 +214,6 @@ export default function Discover({
   const groups = [...new Set(categories.map(item => item.group))];
   const activeCategory = categories.find(c => c.url === activeCatUrl) || categories[0];
   const isVerified = verifyTick >= 0 && isOriginWebViewVerified(source?.bookSourceUrl || '');
-  const confirmWebVerified = (goSearch = false) => {
-    markOriginWebViewVerified(source.bookSourceUrl);
-    if (webUrl && webUrl !== source.bookSourceUrl) markOriginWebViewVerified(webUrl);
-    setVerifyTick(v => v + 1);
-    if (goSearch && onOpenSearch) {
-      onOpenSearch(source);
-    } else {
-      Alert.alert('已同步验证状态', `已为「${source.bookSourceName}」启用当前浏览器会话，接下来搜索、目录与正文都将直接复用本次验证。`);
-    }
-  };
   const openEntry = item => {
     setFilters(false);
     if (isDhl) {
@@ -282,7 +260,7 @@ export default function Discover({
               <Text style={s.quickPillText}>频道 {channel} ⌄</Text>
             </Pressable>
           </>
-        ) : hasNativeCategories ? (
+        ) : (
           <>
             {onVerifySource && (
               <Pressable
@@ -290,7 +268,7 @@ export default function Discover({
                 style={[s.quickPill, isVerified && {borderColor: '#34D399', backgroundColor: '#133126'}]}
               >
                 <Text style={[s.quickPillText, isVerified && {color: '#6EE7B7'}]}>
-                  {isVerified ? '✓ 已验证 · 原站' : '🌐 网页验证 / 登录'}
+                  {isVerified ? '✓ 已验证' : '🌐 网页验证'}
                 </Text>
               </Pressable>
             )}
@@ -310,45 +288,10 @@ export default function Discover({
               );
             })}
           </>
-        ) : (
-          <>
-            <Pressable onPress={() => confirmWebVerified(true)} style={[s.quickPill, s.quickPillActive]}>
-              <Text style={[s.quickPillText, {color: '#FFFFFF', fontWeight: '700'}]}>✓ 已过验证，去搜索</Text>
-            </Pressable>
-            {onAddBookByUrl && (
-              <Pressable
-                onPress={() => {
-                  const targetUrl = webUrl || source.bookSourceUrl;
-                  markOriginWebViewVerified(source.bookSourceUrl);
-                  if (targetUrl) markOriginWebViewVerified(targetUrl);
-                  setVerifyTick(v => v + 1);
-                  onAddBookByUrl(targetUrl, source);
-                }}
-                style={s.quickPill}
-              >
-                <Text style={[s.quickPillText, {color: '#6EE7B7'}]}>＋ 收藏当前页进书架</Text>
-              </Pressable>
-            )}
-            {onVerifySource && (
-              <Pressable
-                onPress={() => onVerifySource({...source, bookSourceUrl: webUrl || source.bookSourceUrl}, () => setVerifyTick(v => v + 1))}
-                style={s.quickPill}
-              >
-                <Text style={s.quickPillText}>⛶ 全屏验证 / 逛站</Text>
-              </Pressable>
-            )}
-            {!!source.bookSourceComment && (
-              <Pressable onPress={() => setShowComment(v => !v)} style={s.quickPill}>
-                <Text style={s.quickPillText}>{showComment ? '收起备注' : '📋 书源备注'}</Text>
-              </Pressable>
-            )}
-          </>
         )}
-        {hasNativeCategories && (
-          <Pressable onPress={() => setRefresh(v => v + 1)} disabled={categoryBusy || activeBusy} style={s.quickPill}>
-            <Text style={s.quickPillText}>↻ 刷新</Text>
-          </Pressable>
-        )}
+        <Pressable onPress={() => setRefresh(v => v + 1)} disabled={categoryBusy || activeBusy} style={s.quickPill}>
+          <Text style={s.quickPillText}>↻ 刷新</Text>
+        </Pressable>
       </ScrollView>
 
       {!!categoryError && (
@@ -452,69 +395,6 @@ export default function Discover({
             )}
           </View>
         )
-      )}
-
-      {!isDhl && !hasNativeCategories && (
-        <View style={{gap: 10}}>
-          {showComment && !!source.bookSourceComment && (
-            <View style={s.darkCard}>
-              <Text style={{color: '#A7F3D0', fontSize: 12, fontWeight: '700'}}>书源作者备注</Text>
-              <Text style={s.muted}>{source.bookSourceComment}</Text>
-            </View>
-          )}
-          <View style={s.webCard}>
-            <View style={s.webBar}>
-              <Pressable disabled={!webCanGoBack} onPress={() => webRef.current?.goBack()} style={[s.webMiniBtn, !webCanGoBack && {opacity: 0.35}]}>
-                <Text style={s.webMiniText}>‹</Text>
-              </Pressable>
-              <Pressable onPress={() => Platform.OS === 'web' ? Linking.openURL(webUrl || source.bookSourceUrl) : webRef.current?.reload()} style={s.webMiniBtn}>
-                <Text style={s.webMiniText}>↻</Text>
-              </Pressable>
-              <Text numberOfLines={1} style={s.webUrlText}>{webUrl || source.bookSourceUrl}</Text>
-              <Text style={{color: isVerified ? '#34D399' : '#FBBF24', fontSize: 11, fontWeight: '600'}}>
-                {isVerified ? '已验证' : '原站'}
-              </Text>
-            </View>
-            <View style={s.webTip}>
-              <Text style={{color: '#A7F3D0', fontSize: 11, lineHeight: 16}}>
-                此书源未配置发现分类，已直接打开原站：您可在此完成人机验证 / 登录，或点进某本书后点上方「＋ 收藏当前页进书架」。
-              </Text>
-            </View>
-            {Platform.OS === 'web' ? (
-              <View style={{padding: 20, gap: 12, alignItems: 'center'}}>
-                <Text style={s.muted}>网页预览模式不支持内嵌第三方站点，请在手机端直接浏览与验证，或新开浏览器标签页查看。</Text>
-                <Pressable onPress={() => Linking.openURL(source.bookSourceUrl)} style={s.greenBtn}>
-                  <Text style={s.greenBtnText}>在浏览器中打开原站</Text>
-                </Pressable>
-              </View>
-            ) : (
-              <View style={{height: 520, backgroundColor: '#fff'}}>
-                <WebView
-                  key={source.bookSourceUrl}
-                  ref={webRef}
-                  source={{uri: source.bookSourceUrl}}
-                  javaScriptEnabled
-                  domStorageEnabled
-                  sharedCookiesEnabled
-                  thirdPartyCookiesEnabled
-                  nestedScrollEnabled
-                  onNavigationStateChange={nav => {
-                    if (nav?.url) setWebUrl(nav.url);
-                    setWebCanGoBack(!!nav?.canGoBack);
-                  }}
-                  onLoadStart={() => setWebLoading(true)}
-                  onLoadEnd={() => setWebLoading(false)}
-                />
-                {webLoading && (
-                  <View pointerEvents="none" style={s.webLoadingPill}>
-                    <ActivityIndicator size="small" color="#34D399" />
-                    <Text style={{color: '#E5E7EB', fontSize: 11}}>加载中…</Text>
-                  </View>
-                )}
-              </View>
-            )}
-          </View>
-        </View>
       )}
 
       <Modal visible={serverPicker} transparent animationType="fade" onRequestClose={() => setServerPicker(false)}>
@@ -692,12 +572,5 @@ const s = StyleSheet.create({
   chip: {paddingHorizontal: 14, paddingVertical: 9, borderRadius: 18, backgroundColor: '#232927', borderWidth: 1, borderColor: '#343D39'},
   chipActive: {backgroundColor: '#22B07D', borderColor: '#22B07D'},
   chipText: {color: '#D1D5DB', fontSize: 13},
-  filterInput: {flex: 1, minWidth: 140, backgroundColor: '#1E2422', color: '#FFFFFF', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: '#343D39'},
-  webCard: {backgroundColor: 'rgba(22,27,25,0.94)', borderRadius: 20, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)'},
-  webBar: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingVertical: 8, backgroundColor: '#1B2320', borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.08)'},
-  webMiniBtn: {width: 30, height: 30, borderRadius: 15, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center'},
-  webMiniText: {color: '#F3F4F6', fontSize: 15, fontWeight: '700'},
-  webUrlText: {flex: 1, color: '#CBD5D0', fontSize: 11},
-  webTip: {backgroundColor: '#132D23', paddingHorizontal: 12, paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: 'rgba(52,211,153,0.2)'},
-  webLoadingPill: {position: 'absolute', top: 10, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingVertical: 5, borderRadius: 16, backgroundColor: 'rgba(18,25,22,0.88)'}
+  filterInput: {flex: 1, minWidth: 140, backgroundColor: '#1E2422', color: '#FFFFFF', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: '#343D39'}
 });
