@@ -576,7 +576,7 @@ export default function Home(p) {
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (canDiscover) setTab('发现');
+                          if (canDiscover || /^https?:\/\//i.test(String(x.bookSourceUrl || ''))) setTab('发现');
                           else openSearchTab(x);
                         }}
                         onLongPress={() => (isDhl ? openDhlConsole(x) : openSourceMenu(x))}
@@ -613,14 +613,14 @@ export default function Home(p) {
                     const canDiscover = hasDiscovery(x);
                     const routeLabel = isDhl
                       ? (() => { try { return dahuilangLineLabel(dahuilangConfig(x).server); } catch { return '待选线'; } })()
-                      : (canDiscover ? '支持发现页' : '');
+                      : (canDiscover ? '分类发现' : (/^https?:\/\//i.test(String(x.bookSourceUrl || '')) ? '原站发现' : ''));
                     return (
                       <Pressable
                         key={x.bookSourceUrl}
                         onPress={() => {
                           setSourceId(x.bookSourceUrl);
                           setResults([]);
-                          if (canDiscover) setTab('发现');
+                          if (canDiscover || /^https?:\/\//i.test(String(x.bookSourceUrl || ''))) setTab('发现');
                           else openSearchTab(x);
                         }}
                         style={u.sourceListCard}
@@ -671,6 +671,8 @@ export default function Home(p) {
               onAdd={addOnline}
               onBack={() => setTab('书源')}
               onOpenSearch={openSearchTab}
+              onVerifySource={p.onVerifySource}
+              onAddBookByUrl={p.onAddBookByUrl}
               onSwitchServer={(target, server) => {
                 if (p.onUpdateDahuilangConfig) {
                   p.onUpdateDahuilangConfig(target, {...(target.dahuilang || {}), server});
@@ -692,7 +694,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.9</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.10</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -756,11 +758,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.9'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.10'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.9" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.10" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}

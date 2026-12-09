@@ -654,3 +654,56 @@ test('笔说阁与手动网页验证会话：Cloudflare 拦截带 challengeUrl�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('新版书海阁（m.shuhaige.net）：POST搜索、tocUrl多页目录与 replaceRegex 去广告压缩空行', async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/search.html') {
+      res.end('<ul class="list"><li><a href="/shu_100.html"><img src="/c.jpg"/></a><p class="bookname"><a href="/shu_100.html">龙族</a></p><p class="data"><a href="/author/jn">江南</a><span>玄幻</span></p><p class="intro">龙族简介</p></li></ul>');
+    } else if (req.url === '/shu_100.html') {
+      res.end('<h1>龙族</h1><a href="/100_1/">开始阅读</a>');
+    } else if (req.url === '/100_1/') {
+      res.end('<ul class="read"><li><a href="/100/1.html">第1章 序幕</a></li></ul><div class="caption"><a href="/100_2/">下一页</a></div>');
+    } else if (req.url === '/100_2/') {
+      res.end('<ul class="read"><li><a href="/100/2.html">第2章 学院</a></li></ul>');
+    } else if (req.url === '/100/1.html') {
+      res.end('<h1>第1章 序幕</h1><div class="content"><p>雨夜降临。</p><p>喜欢龙族请大家收藏：(m.shuhaige.net)书海阁</p><p>列车进站。</p></div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const src = {
+      bookSourceName: '书海阁',
+      bookSourceUrl: base,
+      searchUrl: `${base}/search.html,{"method":"POST","body":"searchkey={{key}}"}`,
+      ruleSearch: {
+        bookList: "//ul[@class='list']/li",
+        name: "//p[@class='bookname']/a@text",
+        author: "//a[contains(@href,'/author/')]@text",
+        bookUrl: "//a[contains(@href,'/shu_')]@href"
+      },
+      ruleBookInfo: {tocUrl: "//a[contains(text(),'阅读')]@href"},
+      ruleToc: {
+        chapterList: "//ul[@class='read']/li/a",
+        chapterName: 'text',
+        chapterUrl: '@href',
+        nextTocUrl: "//div[@class='caption']//a[contains(text(),'下一页')]@href"
+      },
+      ruleContent: {
+        content: "//div[@class='content']/p@text",
+        replaceRegex: '##喜欢.{0,40}请大家收藏：.*|\\(m\\.shuhaige\\.net\\).*##'
+      }
+    };
+    const books = await search(src, '龙族');
+    assert.equal(books.length, 1);
+    const chaps = await catalog(src, books[0]);
+    assert.deepEqual(chaps.map(c => c.title), ['第1章 序幕', '第2章 学院']);
+    const body = await chapterText(src, chaps[0]);
+    assert.equal(body, '雨夜降临。\n\n列车进站。');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

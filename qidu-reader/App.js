@@ -938,6 +938,11 @@ function ReaderApp() {
         setVerifyTarget(null);
         if (typeof retryFn === 'function') setTimeout(() => retryFn(), 260);
       }}
+      onAddCurrentUrl={currentUrl => {
+        const targetSrc = verifyTarget?.source || null;
+        setVerifyTarget(null);
+        setTimeout(() => addBookByUrl(currentUrl, targetSrc), 260);
+      }}
     />
   );
   const switchSheet = (
@@ -1152,10 +1157,10 @@ function ReaderApp() {
     sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
     books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
   }));
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} onAddBookByUrl={addBookByUrl} onVerifySource={src => {
+  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} onAddBookByUrl={addBookByUrl} onVerifySource={(src, onDone) => {
     const verifyUrl = src?.bookSourceUrl || '';
     if (!/^https?:\/\//i.test(verifyUrl)) { Alert.alert('无需验证', '该书源未配置网页地址'); return; }
-    setVerifyTarget({url: verifyUrl, title: `${src.bookSourceName || '书源'} 网页手动验证`});
+    setVerifyTarget({url: verifyUrl, title: `${src.bookSourceName || '书源'} 网页验证与原站`, source: src, retry: typeof onDone === 'function' ? onDone : undefined});
   }} shelfRefreshing={shelfRefreshing} shelfNote={shelfNote} onRefreshShelf={refreshBookshelf} commitSources={commitSources} pickSourceFileText={pickSourceFileText} onSaveRecentSourceUrl={saveRecentSourceUrl} onUpdateDahuilangConfig={updateDahuilangConfig} onSourceCheck={(invalid,results,restore)=>setData(d=>{if(restore){const map=new Map(d.sources.map(s=>[s.bookSourceUrl,s]));for(const s of d.removedSources||[])if(!map.has(s.bookSourceUrl))map.set(s.bookSourceUrl,s);return {...d,sources:[...map.values()],removedSources:[]};}return {...d,sources:d.sources.filter(s=>!invalid.includes(s.bookSourceUrl)),removedSources:invalid.length?d.sources.filter(s=>invalid.includes(s.bookSourceUrl)):d.removedSources,sourceChecks:{...d.sourceChecks,...results}};})} cloudSync={<CloudSync data={data} onRestore={applyBackup}/>} speechSettings={speechSettings} fontPanel={fontPanel} fontReady={fontReady} onExportTheme={exportTheme} onImportTheme={importTheme} pickImage={kind=>run(()=>pick(kind))} data={data} tab={tab} setTab={setTab} busy={busy} onBookDetails={setDetailTarget} openBook={openBook} removeBook={b => Alert.alert('移除书籍', b.title, [{
       text: '取消'
     }, {

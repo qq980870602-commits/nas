@@ -540,7 +540,7 @@ function applyContentReplaceRegex(text, replaceRegex, chapterTitle = '') {
       out = out.replace(new RegExp(pattern, 'gm'), replacement);
     } catch {}
   }
-  return out;
+  return out.replace(/\n{3,}/g, '\n\n');
 }
 
 async function decodeResponseBody(response, source) {
