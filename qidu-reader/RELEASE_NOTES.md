@@ -1,5 +1,5 @@
-众阅 v0.12.11 更新说明：
-1. 恢复之前清爽美观的原生卡片「发现页」界面（移除内嵌网页框），仅展示原生榜单与分类卡片。
-2. 保留便捷的独立全屏「🌐 网页验证」弹窗入口：
-   - 发现页顶部快捷栏与报错卡、搜索页右上角、书源卡片均提供与整体视觉一致的「🌐 网页验证」按钮，点开独立全屏窗口完成验证（并支持后退与一键「＋ 收藏当前页」）。
-3. 完整保留书架顶部「🔗 通过网址添加书籍」、共享 WebView 验证会话与正文广告空行压缩优化。
+众阅 v0.12.12 更新说明：
+1. 修复 iOS 内置「网页手动验证」窗口中验证组件容易卡在「正在验证…」转圈的问题：
+   - 排查 `react-native-webview` 底层源码发现，其默认 `originWhitelist` 仅放行 `http://`、`https://` 和 `about:blank`，会误将网页内部 `about:srcdoc`、`blob:`、`data:` 子框架直接拦截取消，导致内嵌验证框无法加载完成；
+   - 现改为标准网页协议放行（`http:`/`https:`/`about:`/`blob:`/`data:`，仍拦截外部拉起 App 协议），并补齐 `cacheEnabled`、`useSharedProcessPool`、`javaScriptCanOpenWindowsAutomatically`、`contentMode="mobile"` 等标准 iOS `WKWebView` 浏览器配置；
+   - 验证窗口右上角新增「↗」按钮，支持一键跳转系统浏览器查看当前网页。

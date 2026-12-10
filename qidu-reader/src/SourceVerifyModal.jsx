@@ -3,8 +3,16 @@ import {ActivityIndicator, Linking, Modal, Platform, SafeAreaView, StyleSheet, T
 import {WebView} from 'react-native-webview';
 import {markOriginWebViewVerified} from './web-extract.mjs';
 
+function isAllowedWebViewRequest(req) {
+  const url = String(req?.url || '').trim();
+  if (!url) return false;
+  // Allow standard web navigation and internal iframe schemes (about:blank, about:srcdoc, blob:, data:)
+  // while blocking external app-launching schemes (e.g. alipays://, weixin://).
+  return /^(?:https?:|about:|blob:|data:)/i.test(url);
+}
+
 // Visible in-app browser sheet where the user can manually view the target site and complete
-// Cloudflare / site verification directly in their own UI. No automated challenge-solving scripts are injected.
+// site login or verification directly in their own UI. No automated challenge-solving scripts are injected.
 export default function SourceVerifyModal({visible, url, title, onClose, onVerified, onAddCurrentUrl}) {
   const webRef = useRef(null);
   const [currentUrl, setCurrentUrl] = useState(url || '');
@@ -52,7 +60,7 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
               onPress={() => webRef.current?.goBack()}
               style={[s.headerBtn, !canGoBack && {opacity: 0.35}]}
             >
-              <Text style={s.headerBtnText}>‹ 后退</Text>
+              <Text style={s.headerBtnText}>‹</Text>
             </TouchableOpacity>
           )}
           <View style={s.titleWrap}>
@@ -66,7 +74,14 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
             }}
             style={s.headerBtn}
           >
-            <Text style={s.headerBtnText}>{Platform.OS === 'web' ? '浏览器' : '刷新'}</Text>
+            <Text style={s.headerBtnText}>{Platform.OS === 'web' ? '打开' : '刷新'}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => Linking.openURL(currentUrl || url)}
+            style={s.headerBtn}
+            accessibilityLabel="用手机浏览器打开"
+          >
+            <Text style={s.headerBtnText}>↗</Text>
           </TouchableOpacity>
         </View>
 
@@ -88,10 +103,18 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
             <WebView
               ref={webRef}
               source={{uri: url}}
+              originWhitelist={['*']}
+              onShouldStartLoadWithRequest={isAllowedWebViewRequest}
               javaScriptEnabled
+              javaScriptCanOpenWindowsAutomatically
               domStorageEnabled
+              cacheEnabled
+              useSharedProcessPool
               sharedCookiesEnabled
               thirdPartyCookiesEnabled
+              allowsInlineMediaPlayback
+              allowsBackForwardNavigationGestures
+              contentMode="mobile"
               onNavigationStateChange={nav => {
                 if (nav?.url) setCurrentUrl(nav.url);
                 setCanGoBack(!!nav?.canGoBack);
@@ -129,12 +152,12 @@ const s = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 10,
     backgroundColor: '#1B2521',
     borderBottomWidth: 1,
     borderBottomColor: 'rgba(255,255,255,0.08)',
-    gap: 8
+    gap: 6
   },
   headerBtn: {
     paddingHorizontal: 10,
@@ -144,7 +167,7 @@ const s = StyleSheet.create({
   },
   headerBtnText: {color: '#E5E7EB', fontSize: 13, fontWeight: '600'},
   titleWrap: {flex: 1, alignItems: 'center'},
-  title: {color: '#F3F4F6', fontSize: 15, fontWeight: '700'},
+  title: {color: '#F3F4F6', fontSize: 14, fontWeight: '700'},
   sub: {color: '#9CA3AF', fontSize: 11, marginTop: 2},
   tipBar: {
     backgroundColor: '#153428',

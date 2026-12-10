@@ -196,11 +196,15 @@ export default function WebPageExtractor() {
       <WebView
         key={job.id}
         source={{uri: loadUri}}
+        originWhitelist={['*']}
         userAgent={job.userAgent || undefined}
         javaScriptEnabled
         domStorageEnabled
+        cacheEnabled
+        useSharedProcessPool
         sharedCookiesEnabled
         thirdPartyCookiesEnabled
+        contentMode="mobile"
         injectedJavaScript={injectedJS}
         onMessage={event => {
           try {
