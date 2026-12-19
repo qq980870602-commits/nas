@@ -707,3 +707,54 @@ test('新版书海阁（m.shuhaige.net）：POST搜索、tocUrl多页目录与 r
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('带 JS 正文规则的书海阁/网页书源：安全剥离脚本并从已渲染页面自动提取正文（不执行未知 JS）', async () => {
+  const {
+    clearVerifiedWebViewOrigins,
+    configureDynamicHtmlRenderer,
+    extractCssSelectorForWait,
+    markOriginWebViewVerified
+  } = await import('../src/web-extract.mjs');
+
+  assert.equal(
+    extractCssSelectorForWait('@css:.readChapterAppendBody > p@text\n@js:java.webView(null, baseUrl, null)'),
+    '.readChapterAppendBody > p'
+  );
+
+  let seenWaitSelector = '';
+  try {
+    markOriginWebViewVerified('https://book.washai.net/book/1/1.html');
+    configureDynamicHtmlRenderer(async (url, opts) => {
+      seenWaitSelector = opts.waitSelector || '';
+      return {
+        finalUrl: url,
+        html: '<div id="showReading"><div class="readChapterAppendBody"><p>夜色深沉，府中灯火通明。</p><p>她推开雕花木门，目光平静地望向堂中众人。</p></div></div>'
+      };
+    });
+
+    const jsShuhaiSource = {
+      bookSourceName: '书海阁',
+      bookSourceUrl: 'https://book.washai.net',
+      ruleContent: {
+        content: '<js>java.webView(null, baseUrl, ".readChapterAppendBody")</js>'
+      }
+    };
+    const body = await chapterText(jsShuhaiSource, {title: '第1章', url: 'https://book.washai.net/book/1/1.html'});
+    assert.equal(seenWaitSelector, '.readChapterAppendBody > p, .readChapterAppendBody');
+    assert.match(body, /夜色深沉/);
+    assert.match(body, /目光平静地望向堂中众人/);
+
+    const prefixJsSource = {
+      bookSourceName: '带尾部JS网页源',
+      bookSourceUrl: 'https://book.washai.net',
+      ruleContent: {
+        content: '@css:.readChapterAppendBody > p@text\n@js:result.split("\\n").filter(Boolean).join("\\n")'
+      }
+    };
+    const body2 = await chapterText(prefixJsSource, {title: '第1章', url: 'https://book.washai.net/book/1/1.html'});
+    assert.match(body2, /夜色深沉/);
+  } finally {
+    configureDynamicHtmlRenderer(null);
+    clearVerifiedWebViewOrigins();
+  }
+});

@@ -170,13 +170,15 @@ export default function WebPageExtractor() {
           }
           var ready = false;
           if (sel) {
-            var nodes = document.querySelectorAll(sel);
+            var nodes = [];
+            try { nodes = document.querySelectorAll(sel); } catch (selErr) { sel = ''; }
             var textLen = 0;
             for (var i = 0; i < nodes.length; i++) {
               textLen += (nodes[i].innerText || nodes[i].textContent || '').trim().length;
             }
             if (nodes.length > 0 && textLen > 20) ready = true;
-          } else if (document.readyState === 'complete') {
+          }
+          if (!sel && document.readyState === 'complete') {
             ready = true;
           }
           if (ready || tries >= maxTries) {

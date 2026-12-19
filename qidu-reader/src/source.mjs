@@ -850,6 +850,8 @@ function extractFallbackFollowingChapters(ctx, r, pageUrl, source, seenChapters,
 }
 
 const FALLBACK_CONTENT_SELECTORS = [
+  '.readChapterAppendBody',
+  '#showReading',
   'article',
   '#content',
   '#chaptercontent',
@@ -1081,6 +1083,37 @@ export async function catalog(source, book) {
   return chapters;
 }
 
+function extractChapterPart(ctx, rawRule, source) {
+  let ruleError = null;
+  let part = '';
+  try {
+    part = values(ctx, rawRule, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+  } catch (err) {
+    ruleError = err;
+    // Never execute arbitrary JS from a source rule. If the rule has a static CSS/XPath prefix before @js:/<js>, try it safely.
+    const staticPrefix = String(rawRule || '').replace(/(?:@js:|<js>)[\s\S]*$/i, '').trim();
+    if (staticPrefix && staticPrefix !== String(rawRule || '').trim()) {
+      try {
+        part = values(ctx, staticPrefix, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      } catch {}
+    }
+  }
+  if (!part && isShuhaiGe(source) && ctx && 'html' in ctx) {
+    try {
+      part = values(ctx, '@css:.readChapterAppendBody > p@text', false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+    } catch {}
+    if (!part) {
+      try {
+        part = values(ctx, '@css:.readChapterAppendBody@html', false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      } catch {}
+    }
+  }
+  if (!part) {
+    part = extractFallbackContent(ctx, rawRule, source);
+  }
+  return {part, ruleError};
+}
+
 export async function chapterText(source, chapter) {
   if (isSudugu(source)) return suduguClient.chapterText(source, chapter);
   if (isDahuilang(source)) return dahuilangClient.chapterText(source, chapter);
@@ -1095,7 +1128,9 @@ export async function chapterText(source, chapter) {
   const maxPages = 30;
   let origin = '';
   try { origin = new URL(pageUrl).origin; } catch {}
-  const waitSelector = extractCssSelectorForWait(r.content);
+  const waitSelector = extractCssSelectorForWait(r.content)
+    || (isShuhaiGe(source) ? '.readChapterAppendBody > p, .readChapterAppendBody' : '');
+  let lastRuleError = null;
 
   while (pageUrl) {
     if (seenPages.has(pageUrl)) throw new Error('正文分页出现循环链接');
@@ -1117,15 +1152,17 @@ export async function chapterText(source, chapter) {
         }
         ctx = context(rendered.html);
         ctx.finalUrl = rendered.finalUrl || pageUrl;
-        part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
-        if (!part) part = extractFallbackContent(ctx, r.content, source);
+        const extracted = extractChapterPart(ctx, r.content, source);
+        part = extracted.part;
+        if (extracted.ruleError) lastRuleError = extracted.ruleError;
       }
     }
 
     if (!part && !verifiedSession) {
       ctx = await load(pageUrl, source);
-      part = values(ctx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
-      if (!part) part = extractFallbackContent(ctx, r.content, source);
+      const extracted = extractChapterPart(ctx, r.content, source);
+      part = extracted.part;
+      if (extracted.ruleError) lastRuleError = extracted.ruleError;
     }
 
     // Fallback to real native WebView rendering when static HTML returns an empty JS skeleton (e.g. book.washai.net)
@@ -1137,11 +1174,11 @@ export async function chapterText(source, chapter) {
         }
         const dynamicCtx = context(rendered.html);
         dynamicCtx.finalUrl = rendered.finalUrl || pageUrl;
-        let dynamicPart = values(dynamicCtx, r.content, false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
-        if (!dynamicPart) dynamicPart = extractFallbackContent(dynamicCtx, r.content, source);
-        if (dynamicPart) {
+        const extracted = extractChapterPart(dynamicCtx, r.content, source);
+        if (extracted.ruleError) lastRuleError = extracted.ruleError;
+        if (extracted.part) {
           ctx = dynamicCtx;
-          part = dynamicPart;
+          part = extracted.part;
           if (origin) dynamicContentOrigins.add(origin);
         }
       }
@@ -1168,7 +1205,10 @@ export async function chapterText(source, chapter) {
   if (r.replaceRegex) {
     content = applyContentReplaceRegex(content, r.replaceRegex, chapter.title).trim();
   }
-  if (!content) throw new Error('正文为空，请检查书源规则');
+  if (!content) {
+    if (lastRuleError) throw lastRuleError;
+    throw new Error('正文为空，请检查书源规则');
+  }
   return content;
 }
 

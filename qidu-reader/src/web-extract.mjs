@@ -123,7 +123,8 @@ function xpathToWaitCss(raw) {
 
 // Extract a plain CSS selector from a Legado rule like "@css:.readChapterAppendBody > p@text##..." or "//article/p@text"
 export function extractCssSelectorForWait(rule = '') {
-  const firstBranch = String(rule || '').split('||')[0].split('&&')[0].split('##')[0].trim();
+  const withoutJs = String(rule || '').replace(/(?:@js:|<js>)[\s\S]*$/i, '').trim();
+  const firstBranch = withoutJs.split('||')[0].split('&&')[0].split('##')[0].trim();
   if (!firstBranch || /^\$/.test(firstBranch)) return '';
   if (/^@XPath:|^\/\//i.test(firstBranch)) return xpathToWaitCss(firstBranch);
   const cleaned = firstBranch.replace(/^@css:/i, '');
