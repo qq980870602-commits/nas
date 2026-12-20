@@ -693,7 +693,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.13</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.14</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -757,11 +757,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.13'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.14'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.13" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.14" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -788,7 +788,7 @@ export default function Home(p) {
                   onChangeText={setKeyword}
                   onSubmitEditing={() => runSearchWithHistory()}
                   returnKeyType="search"
-                  placeholder={source && isDahuilang(source) ? '书名或作者（支持 x:书名@番茄）' : '书名或作者'}
+                  placeholder={source && isDahuilang(source) ? '书名或作者（x:小说 / m:漫画@平台）' : '书名或作者'}
                   placeholderTextColor="#8D9994"
                   style={u.searchInput}
                 />

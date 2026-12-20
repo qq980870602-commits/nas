@@ -15,6 +15,49 @@ export function parseReviewContent(html,server,meta={}){
  walk(doc.children);for(const token of tokens){if(token.block){append(getOuterHTML(token.block));attach(findAll(n=>n.type==='tag'&&n.name==='comment',[token.block])[0]);}else if(token.comment)attach(token.comment);else append(token.text);}
  return {content:paragraphs.join('\n\n'),communityReviews,communityLoaded:true};
 }
+ export function extractComicImages(raw, baseUrl = '') {
+  const out = [];
+  const seen = new Set();
+  const pushUrl = candidate => {
+    const clean = String(candidate || '').trim();
+    if (!clean || /^data:image\/svg/i.test(clean)) return;
+    try {
+      const resolved = baseUrl ? new URL(clean, baseUrl) : new URL(clean);
+      if (!['https:', 'http:'].includes(resolved.protocol) || resolved.username || resolved.password) return;
+      if (!seen.has(resolved.href)) {
+        seen.add(resolved.href);
+        out.push(resolved.href);
+      }
+    } catch {}
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') pushUrl(item);
+      else if (item && typeof item === 'object') pushUrl(item.url || item.src || item.image || item.img);
+    }
+    return out;
+  }
+  const str = String(raw || '').trim();
+  if (!str) return out;
+  if (str.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) return extractComicImages(parsed, baseUrl);
+    } catch {}
+  }
+  const doc = parseDocument(str, {recognizeSelfClosing: true});
+  for (const img of findAll(n => n.type === 'tag' && n.name === 'img', doc.children)) {
+    const a = img.attribs || {};
+    pushUrl(a['data-original'] || a['data-src'] || a['data-url'] || a.src);
+  }
+  if (!out.length) {
+    for (const line of str.split(/[\r\n]+/)) {
+      const trimmed = line.trim();
+      if (/^https?:\/\/\S+$/i.test(trimmed)) pushUrl(trimmed);
+    }
+  }
+  return out;
+}
 export function rawParagraphs(content){return String(content||'').replace(/^\uFEFF/,'').split(/\r?\n+/).filter(x=>x.trim()).map(x=>x.trim());}
 export function noteKey(chapter,index){const raw=rawParagraphs(chapter.content)[index]||'';let hash=2166136261;for(let i=0;i<raw.length;i++)hash=Math.imul(hash^raw.charCodeAt(i),16777619);return 'note-'+encodeURIComponent(chapter.url||chapter.title||'local')+'-'+index+'-'+(hash>>>0).toString(16);}
 export function localNotes(book,chapter,index){const items=book.paragraphNotes?.[noteKey(chapter,index)];return Array.isArray(items)?items.filter(x=>x&&typeof x.text==='string'&&typeof x.id==='string'):[];}

@@ -129,3 +129,46 @@ test('大灰狼控制台完整接口：检测登录、健康测速、清除设�
   assert.equal(await client.clearDevices(source),'设备清除成功');
   assert.equal(await client.handoffUrl(source),'https://one.example/source_login_handoff?code=abc_code');
 });
+
+test('大灰狼漫画源完整链路：m:漫画搜索、发现页漫画榜单、目录与条漫图片提取',async()=>{
+  const client=createDahuilangClient({
+    sessionProvider:async()=>({token:'tok',deviceId:'dev',server:'https://one.example'}),
+    fetcher:async(url,options)=>{
+      const u=new URL(url);
+      if(u.pathname==='/search'){
+        assert.equal(u.searchParams.get('tab'),'漫画');
+        assert.equal(u.searchParams.get('source'),'腾讯');
+        return Response.json({code:0,data:[{book_id:'m1',book_name:'斗破漫画',author:'任翔',source:'腾讯',tab:'漫画',thumb_url:'https://img.example/cover.jpg'}]});
+      }
+      if(u.pathname==='/discovestyle'){
+        assert.equal(u.searchParams.get('tab'),'漫画');
+        return Response.json({code:0,data:[{title:'人气漫画榜',url:'https://one.example/get_discover?source=腾讯&tab=漫画&page={{page}}'}]});
+      }
+      if(u.pathname==='/catalog'){
+        assert.equal(u.searchParams.get('tab'),'漫画');
+        return Response.json({code:0,data:[{item_id:'c1',title:'第1话 陨落的天才',source:'腾讯'}]});
+      }
+      if(u.pathname==='/content'){
+        const body=JSON.parse(options.body);
+        assert.equal(body.tab,'漫画');
+        return Response.json({code:0,content:'<p><img src="https://img.example/1.jpg"/><img data-src="https://img.example/2.jpg"/></p>'});
+      }
+      throw Error('unexpected '+u.pathname);
+    }
+  });
+  const books=await client.search(source,'m:斗破@腾讯');
+  assert.equal(books.length,1);
+  assert.equal(books[0].contentType,'comic');
+  assert.equal(books[0].dahuilang.tab,'漫画');
+
+  const cats=await client.discoveryCategories(source,{platform:'腾讯',channel:'男频',tab:'漫画'});
+  assert.equal(cats.length,1);
+  assert.equal(cats[0].title,'人气漫画榜');
+
+  const chaps=await client.catalog(source,books[0]);
+  assert.equal(chaps[0].isComic,true);
+
+  const data=await client.chapterData(source,chaps[0]);
+  assert.equal(data.isComic,true);
+  assert.deepEqual(data.images,['https://img.example/1.jpg','https://img.example/2.jpg']);
+});

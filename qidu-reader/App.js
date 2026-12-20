@@ -27,6 +27,8 @@ import CloudSync from './src/CloudSync.jsx';
 import ParagraphNotes from './src/ParagraphNotes.jsx';
 import {isDahuilang} from './src/dahuilang.mjs';
 import ReaderView from './src/ReaderView.jsx';
+import ComicReaderView from './src/ComicReaderView.jsx';
+import {FONT_MAX_BYTES, IMAGE_MAX_BYTES, inferAssetExtension, validateFontHeaderBytes} from './src/media-safety.mjs';
 import {createSpeechController} from './src/speech-controller.js';
 import {parseTtsSources} from './src/tts.mjs';
 import Home from './src/Home.jsx';
@@ -173,6 +175,7 @@ function ReaderApp() {
   const autoHealMap=useRef(new Map());
   const endCheckBusyRef=useRef(false);
   const lastEndCheckRef=useRef({bookId:null,at:0});
+  const autoAdvanceSpeechRef=useRef(false);
 
   const resolveBookSource = item => {
     if (!item?.source) return null;
@@ -425,31 +428,74 @@ function ReaderApp() {
     }, 350);
     return () => clearTimeout(timer);
   }, [data, ready]);
-  useEffect(()=>{let alive=true;const f=settings.uiFontDefinition;if(!f){setUiFontReady(null);return;}Font.loadAsync({[f.name]:f.uri}).then(()=>{if(alive)setUiFontReady(f.name);}).catch(()=>{});return()=>{alive=false;};},[settings.uiFontDefinition?.uri]);
+  useEffect(() => {
+    let alive = true;
+    const f = settings.uiFontDefinition;
+    if (!f?.name || !f?.uri) { setUiFontReady(null); return; }
+    (async () => {
+      try {
+        if (Platform.OS !== 'web') {
+          const info = await FS.getInfoAsync(f.uri);
+          if (!info?.exists) { if (alive) setUiFontReady(null); return; }
+        }
+        if (Font.isLoaded?.(f.name)) {
+          if (alive) setUiFontReady(f.name);
+          return;
+        }
+        await Font.loadAsync({[f.name]: f.uri});
+        if (alive) setUiFontReady(f.name);
+      } catch {
+        if (alive) setUiFontReady(null);
+      }
+    })();
+    return () => { alive = false; };
+  }, [settings.uiFontDefinition?.name, settings.uiFontDefinition?.uri]);
   useEffect(() => {
     const f = settings.font;
-    if (!f) {
+    if (!f?.name || !f?.uri) {
       setFontReady(null);
       return;
     }
     let valid = true;
-    Font.loadAsync({
-      [f.name]: f.uri
-    }).then(() => {
-      if (valid) setFontReady(f.name);
-    }).catch(e => Alert.alert('字体加载失败', e.message));
+    (async () => {
+      try {
+        if (Platform.OS !== 'web') {
+          const info = await FS.getInfoAsync(f.uri);
+          if (!info?.exists || (info.size !== undefined && info.size <= 0)) {
+            if (valid) setFontReady(null);
+            return;
+          }
+        }
+        if (Font.isLoaded?.(f.name)) {
+          if (valid) setFontReady(f.name);
+          return;
+        }
+        await Font.loadAsync({[f.name]: f.uri});
+        if (valid) setFontReady(f.name);
+      } catch (e) {
+        if (valid) {
+          setFontReady(null);
+          Alert.alert('字体加载失败，已自动恢复系统字体', e?.message || '请确认导入的是有效的 TTF / OTF 字体文件');
+        }
+      }
+    })();
     return () => {
       valid = false;
     };
-  }, [settings.font]);
+  }, [settings.font?.name, settings.font?.uri]);
   useEffect(() => {
     restore.current = true;lastParagraph.current=0;
   }, [bookId, book?.index]);
   useEffect(() => {
+    if (autoAdvanceSpeechRef.current) {
+      autoAdvanceSpeechRef.current = false;
+      return;
+    }
     speechToken.current++;
     speechController.current.stop();
     setSpeaking(false);
     return () => {
+      if (autoAdvanceSpeechRef.current) return;
       speechToken.current++;
       speechController.current.stop();
     };
@@ -461,7 +507,8 @@ function ReaderApp() {
     const flush = () => {
       const end = Date.now(),
         since = start;
-      if (active && end > since) setData(d => ({
+      // Keep counting listen time while playing audio in background or locked screen.
+      if ((active || speaking) && end > since) setData(d => ({
         ...d,
         stats: recordTime(d.stats, since, end, speaking ? 'listen' : 'read')
       }));
@@ -471,11 +518,7 @@ function ReaderApp() {
     const sub = AppState.addEventListener('change', state => {
       flush();
       active = state === 'active';
-      if (!active && speaking) {
-        speechToken.current++;
-        speechController.current.stop();
-        setSpeaking(false);
-      }
+      // Do NOT stop speech when moving to background/lock screen so background listening stays alive!
     });
     return () => {
       clearInterval(timer);
@@ -483,12 +526,97 @@ function ReaderApp() {
       flush();
     };
   }, [ready, bookId, panel, detailTarget, speaking]);
-  const toggleSpeech = () => {
-    if(speaking){speechController.current.stop();setSpeaking(false);reader.current?.clearHighlight();return;}
-    if(!chapter?.content){Alert.alert('没有正文','请先加载当前章节');return;}
+  const startSpeechForChapter = (targetBook, targetIndex, startPara = 0) => {
+    const chap = targetBook?.chapters?.[targetIndex];
+    if (!chap?.content) {
+      setSpeaking(false);
+      Alert.alert('没有正文', '请先加载当前章节');
+      return;
+    }
+    if (targetBook.contentType === 'comic' || targetBook.dahuilang?.tab === '漫画' || chap.isComic) {
+      setSpeaking(false);
+      Alert.alert('漫画模式', '当前为漫画章节，暂不支持语音朗读');
+      return;
+    }
+    const curSettings = dataRef.current.settings;
+    const ttsSource = (curSettings.ttsSources || []).find(x => x.id === curSettings.ttsSourceId) || null;
+    const sessionToken = ++speechToken.current;
     setSpeaking(true);
-    const source=(settings.ttsSources||[]).find(x=>x.id===settings.ttsSourceId);
-    speechController.current.start({content:readerParagraphs(chapter.content,settings),settings,source,startParagraph:lastParagraph.current,onParagraph:index=>{setSpeechParagraph(index);reader.current?.highlight(index);},onRange:(index,offset,length)=>reader.current?.highlight(index,offset,length),onDone:()=>{setSpeaking(false);reader.current?.clearHighlight();},onError:e=>{setSpeaking(false);reader.current?.clearHighlight();Alert.alert('朗读失败',e.message);}});
+    speechController.current.start({
+      content: readerParagraphs(chap.content, curSettings),
+      settings: curSettings,
+      source: ttsSource,
+      startParagraph: startPara,
+      onParagraph: index => {
+        setSpeechParagraph(index);
+        lastParagraph.current = index;
+        reader.current?.highlight(index);
+      },
+      onRange: (index, offset, length) => reader.current?.highlight(index, offset, length),
+      onDone: async () => {
+        if (sessionToken !== speechToken.current) return;
+        reader.current?.clearHighlight();
+        const latestBook = dataRef.current.books.find(x => x.id === targetBook.id);
+        const nextIndex = targetIndex + 1;
+        if (latestBook && nextIndex < latestBook.chapters.length) {
+          try {
+            autoAdvanceSpeechRef.current = true;
+            updateBook(latestBook.id, {index: nextIndex, progress: 0, lastRead: Date.now()});
+            lastParagraph.current = 0;
+            const loaded = latestBook.source
+              ? await cacheRef.current.ensure(latestBook.id, nextIndex)
+              : latestBook.chapters[nextIndex];
+            if (sessionToken !== speechToken.current) return;
+            const refreshedBook = dataRef.current.books.find(x => x.id === latestBook.id) || latestBook;
+            const nextChap = loaded?.content ? {...refreshedBook, chapters: refreshedBook.chapters.map((c, i) => i === nextIndex ? {...c, ...loaded} : c)} : refreshedBook;
+            if (nextChap.chapters[nextIndex]?.content) {
+              startSpeechForChapter(nextChap, nextIndex, 0);
+              return;
+            }
+          } catch (err) {
+            autoAdvanceSpeechRef.current = false;
+            setSpeaking(false);
+            Alert.alert('自动连播下一章失败', err?.message || String(err));
+            return;
+          }
+        }
+        setSpeaking(false);
+      },
+      onError: e => {
+        if (sessionToken !== speechToken.current) return;
+        setSpeaking(false);
+        reader.current?.clearHighlight();
+        Alert.alert('朗读失败', e?.message || String(e || '语音引擎启动失败'));
+      }
+    });
+  };
+  const toggleSpeech = () => {
+    if (speaking) {
+      speechToken.current++;
+      autoAdvanceSpeechRef.current = false;
+      speechController.current.stop();
+      setSpeaking(false);
+      reader.current?.clearHighlight();
+      return;
+    }
+    startSpeechForChapter(book, book.index, lastParagraph.current || 0);
+  };
+  const testSpeech = () => {
+    const curSettings = dataRef.current.settings;
+    const ttsSource = (curSettings.ttsSources || []).find(x => x.id === curSettings.ttsSourceId) || null;
+    speechToken.current++;
+    setSpeaking(true);
+    speechController.current.start({
+      content: [{index: 0, text: '众阅听书语音测试成功，当前语速与音色均正常。'}],
+      settings: curSettings,
+      source: ttsSource,
+      startParagraph: 0,
+      onDone: () => setSpeaking(false),
+      onError: e => {
+        setSpeaking(false);
+        Alert.alert('试听失败', e?.message || String(e || '请检查手机系统中文 TTS 或自定义语音包地址'));
+      }
+    });
   };
   const toggleBookmark = () => {
     const marks = book.bookmarks || [];
@@ -581,14 +709,41 @@ function ReaderApp() {
     } else if (kind === 'source') {
       addSources(await FS.readAsStringAsync(asset.uri));
     } else {
-      const valid = kind === 'font' ? /\.(ttf|otf)$/i : /\.(png|jpe?g|webp)$/i;
-      if (!valid.test(asset.name)) throw new Error(kind === 'font' ? '请选择 TTF 或 OTF 字体' : '请选择 PNG、JPG 或 WebP 图片');
-      const uri = FS.documentDirectory + kind + '-' + Date.now() + '.' + asset.name.split('.').pop();
+      const isFont = kind === 'font';
+      const ext = inferAssetExtension(asset.name, asset.mimeType, isFont ? 'font' : 'image');
+      if (isFont && ext === 'ttc') throw new Error('暂不支持 .ttc 字体合集，请导入单个 .ttf 或 .otf 字体');
+      if (!ext) throw new Error(isFont ? '请选择有效的 TTF 或 OTF 字体文件' : '请选择 PNG、JPG 或 WebP 图片');
+      const limit = isFont ? FONT_MAX_BYTES : IMAGE_MAX_BYTES;
+      if (asset.size && asset.size > limit) {
+        throw new Error(isFont ? '字体文件超过 25 MB，请选择体积较小的字体以避免内存不足' : '背景图片超过 12 MB，请先压缩后再导入');
+      }
+      if (Platform.OS === 'web') {
+        if (isFont) throw new Error('网页预览暂不支持导入本地字体，请在手机端导入');
+        updateSettings({[kind]: asset.uri});
+        return;
+      }
+      if (isFont) {
+        const headB64 = await FS.readAsStringAsync(asset.uri, {encoding: FS.EncodingType.Base64, position: 0, length: 16});
+        const check = validateFontHeaderBytes(base64ToUint8Array(headB64));
+        if (!check.ok) throw new Error(check.reason);
+      }
+      const stamp = Date.now();
+      const uri = FS.documentDirectory + kind + '-' + stamp + '.' + ext;
       await FS.copyAsync({
         from: asset.uri,
         to: uri
       });
-      updateSettings(kind === 'font' ? (()=>{const font={name:'UserFont'+Date.now(),label:asset.name,uri};return {font,fonts:[...(settings.fonts||[]),font]};})() : {[kind]:uri});
+      if (isFont) {
+        const fontName = 'UserFont' + stamp;
+        // Pre-verify native font registration before switching UI/reader to prevent crash on malformed fonts
+        await Font.loadAsync({[fontName]: uri});
+        const label = (asset.name || ('自定义字体.' + ext)).replace(/\.(ttf|otf)$/i, '');
+        const font = {name: fontName, label, uri};
+        setFontReady(fontName);
+        updateSettings({font, fonts: [...(dataRef.current.settings.fonts || []), font]});
+      } else {
+        updateSettings({[kind]: uri});
+      }
     }
   };
   const readPickedText = async asset => {
@@ -743,6 +898,8 @@ function ReaderApp() {
       id: String(Date.now()) + '-' + Math.floor(Math.random() * 1000),
       title: info.title || item.title || fallbackTitle,
       author: info.author || item.author || '',
+      ...(info.contentType || item.contentType ? {contentType: info.contentType || item.contentType} : {}),
+      ...(info.dahuilang || item.dahuilang ? {dahuilang: info.dahuilang || item.dahuilang} : {}),
       source: resolved,
       originUrl: item.url,
       latestChapter: chapters[chapters.length - 1]?.title || info.latestChapter || '',
@@ -828,8 +985,8 @@ function ReaderApp() {
     }
     await commitAddOnline({title: '', author: '', url: cleanUrl}, matched, true);
   });
-  const importTts=text=>run(async()=>{const imported=parseTtsSources(text);updateSettings({ttsSources:[...(settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported]});Alert.alert('已导入朗读源',imported.length+' 个');});
-  const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await FS.readAsStringAsync(result.assets[0].uri));updateSettings({ttsSources:[...(settings.ttsSources||[]),...imported]});});
+  const importTts=(text,{selectFirst=false}={})=>run(async()=>{const imported=parseTtsSources(text);const merged=[...(dataRef.current.settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported];updateSettings({ttsSources:merged,...(selectFirst&&imported[0]?{ttsSourceId:imported[0].id}:{})});Alert.alert('语音包已添加',`已导入 ${imported.length} 个语音包${selectFirst&&imported[0]?`，已自动设为当前语音「${imported[0].name}」`:''}`);});
+  const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await readPickedText(result.assets[0]));const merged=[...(dataRef.current.settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported];updateSettings({ttsSources:merged,...(imported[0]?{ttsSourceId:imported[0].id}:{})});Alert.alert('语音包已导入',`已导入 ${imported.length} 个语音包`);});
   const exportTheme=()=>run(async()=>{
     if(!(await Sharing.isAvailableAsync()))throw Error('此设备不支持分享');const bundle={...themeFile(settings),version:2,assets:[]};let total=0;
     for(const key of ['appImage','image','startupImage','cardImageLight','cardImageDark','font']){const value=settings[key],uri=key==='font'?value?.uri:value;if(!uri)continue;if(key==='font'&&value.bundled){bundle.bundledFont='ZhongXingBi-Regular';continue;}const info=await FS.getInfoAsync(uri);if(!info.exists)continue;if(info.size>8*1024*1024)throw Error('单个主题素材超过 8MB，请先更换较小文件');total+=info.size;if(total>24*1024*1024)throw Error('主题素材总量超过 24MB');bundle.assets.push({key,ext:uri.split('.').pop().toLowerCase(),label:key==='font'?value.label:undefined,data:await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64})});}
@@ -916,7 +1073,7 @@ function ReaderApp() {
     Alert.alert('主题已导入');
   });
   const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · {(settings.fonts||[]).length} 个自定义字体</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>updateSettings({font:(settings.fonts||[]).find(f=>f.name===name)||null})}/><Choice items={[[1,'＋ 导入 TTF / OTF']]} onChange={()=>run(()=>pick('font'))}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})})}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>移除只取消字体列表引用，不影响书架。</Text></View>;
-  const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;
+  const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onTestSpeech={testSpeech} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;
   const settingView=renderSettings('主题'),speechSettings=renderSettings('朗读');
   const updateSheet = (
     <AppUpdateSheet
@@ -971,6 +1128,7 @@ function ReaderApp() {
   if (book) {
     const isLastChapter = book.index >= book.chapters.length - 1;
     const isBookmarked = (book.bookmarks || []).includes(book.index);
+    const isComicBook = !!(book.contentType === 'comic' || book.dahuilang?.tab === '漫画' || chapter?.isComic || (Array.isArray(chapter?.images) && chapter.images.length > 0));
     return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><SafeAreaView style={[s.root, {
       backgroundColor: readerColors.background
     }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />
@@ -1011,7 +1169,18 @@ function ReaderApp() {
       </View>
     )}
     <View style={{flex: 1}}>
-      <ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>
+      {isComicBook ? (
+        <ComicReaderView
+          key={book.id}
+          book={book}
+          chapter={chapter}
+          onProgress={progress => { const n = Date.now(); if (n - lastSave.current > 400) { lastSave.current = n; updateBook(book.id, {progress}); } }}
+          onChapter={direction => goChapter(book.index + direction)}
+          onMenu={() => setToolbarVisible(v => !v)}
+        />
+      ) : (
+        <ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>
+      )}
       {!!chapterLoadError && !chapter?.content && (
         <View style={s.chapterErrCard}>
           <Text style={s.chapterErrTitle}>本章加载失败：{chapterLoadError}</Text>

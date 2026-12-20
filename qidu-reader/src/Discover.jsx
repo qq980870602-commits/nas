@@ -74,6 +74,7 @@ export default function Discover({
   const [platform, setPlatform] = useState(initialPlatform && initialPlatform !== '全部' && !initialPlatform.includes(',') ? initialPlatform : '番茄');
   const [draft, setDraft] = useState(platform);
   const [channel, setChannel] = useState('男频');
+  const [contentTab, setContentTab] = useState(source?.dahuilang?.contentType === '漫画' ? '漫画' : '小说');
   const [categories, setCategories] = useState([]);
   const [sections, setSections] = useState([]);
   const [activeCatUrl, setActiveCatUrl] = useState('');
@@ -148,7 +149,7 @@ export default function Discover({
     setCategoryError('');
     if (!source) { setCategoryBusy(false); return; }
     setCategoryBusy(true);
-    client.discoveryCategories(source, {platform, channel}).then(items => {
+    client.discoveryCategories(source, {platform, channel, tab: contentTab}).then(items => {
       if (ticket !== epoch.current) return;
       setCategories(items);
       setGroup(items[0]?.group || '');
@@ -171,7 +172,7 @@ export default function Discover({
       if (ticket === epoch.current) setCategoryBusy(false);
     });
     return () => { epoch.current++; listEpoch.current++; genericEpoch.current++; };
-  }, [source?.bookSourceUrl, server, platform, channel, refresh]);
+  }, [source?.bookSourceUrl, server, platform, channel, contentTab, refresh]);
 
   const loadBooks = async targetPage => {
     if (!source || !entry) return;
@@ -250,6 +251,11 @@ export default function Discover({
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.quickBar}>
         {isDhl ? (
           <>
+            <Pressable onPress={() => setContentTab(t => t === '小说' ? '漫画' : '小说')} style={[s.quickPill, contentTab === '漫画' && s.quickPillActive]}>
+              <Text style={[s.quickPillText, contentTab === '漫画' && {color: '#FFFFFF', fontWeight: '700'}]}>
+                {contentTab === '漫画' ? '🖼 漫画 ⇄' : '📖 小说 ⇄'}
+              </Text>
+            </Pressable>
             <Pressable onPress={() => setServerPicker(true)} style={s.quickPill}>
               <Text numberOfLines={1} style={s.quickPillText}>线路 {dahuilangLineLabel(server)} ({server}) ⌄</Text>
             </Pressable>
@@ -481,7 +487,14 @@ export default function Discover({
                 {isDhl && (
                   <>
                     <View style={s.row}>
-                      {['番茄', '七猫', '书旗', 'QQ阅读', '起点', '得间'].map(value => (
+                      {['小说', '漫画'].map(value => (
+                        <Pressable key={value} onPress={() => setContentTab(value)} style={[s.chip, contentTab === value && s.chipActive]}>
+                          <Text style={[s.chipText, contentTab === value && {color: '#fff'}]}>{value === '漫画' ? '🖼 漫画源' : '📖 小说源'}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                    <View style={s.row}>
+                      {(contentTab === '漫画' ? ['番茄', '腾讯', '快看', '哔哩', '七猫', '书旗'] : ['番茄', '七猫', '书旗', 'QQ阅读', '起点', '得间']).map(value => (
                         <Pressable key={value} onPress={() => { setPlatform(value); setDraft(value); }} style={[s.chip, platform === value && s.chipActive]}>
                           <Text style={[s.chipText, platform === value && {color: '#fff'}]}>{value}</Text>
                         </Pressable>

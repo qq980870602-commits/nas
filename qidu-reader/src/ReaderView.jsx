@@ -10,9 +10,29 @@ import {bubbleCounts} from './paragraphs.mjs';
 import {readerParagraphs} from './text-processing.mjs';
 import {readerDocument} from './reader-document.mjs';
 import {resolveBrightnessOverride,resolveBrightnessRestore} from './reading-policy.mjs';
+import {toSafeFileUri} from './media-safety.mjs';
 export default forwardRef(function ReaderView({book,chapter,settings,onProgress,onChapter,onExit,onMenu,onParagraph,onBubble,controlsActive=true,volumeActive=true},ref){
  const view=useRef(null),callbacks=useRef({}),readyRef=useRef(false);callbacks.current={onProgress,onChapter,onExit,onMenu,onParagraph,onBubble};const [assets,setAssets]=useState(null),[error,setError]=useState('');
- useEffect(()=>{let active=true;setAssets(null);setError('');const read=async(uri,type)=>{if(!uri)return null;if(Platform.OS==='web')return uri;const ext=uri.split('.').pop().toLowerCase();const mime=type==='font'?(ext==='otf'?'font/otf':'font/ttf'):(ext==='png'?'image/png':ext==='webp'?'image/webp':'image/jpeg');return 'data:'+mime+';base64,'+await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64});};Promise.all([read(settings.font?.uri,'font'),read(settings.image,'image')]).then(([fontData,imageData])=>{if(active)setAssets({fontData,imageData});}).catch(e=>{if(active){setAssets({});setError(e.message);Alert.alert('图片或字体读取失败',e.message);}});return()=>{active=false;};},[settings.font?.uri,settings.image]);
+ useEffect(()=>{
+  let active=true;
+  setError('');
+  const resolveAsset=async(uri,type)=>{
+   if(!uri)return null;
+   if(Platform.OS==='web'||/^data:/i.test(uri))return uri;
+   try{
+    const info=await FS.getInfoAsync(uri);
+    if(!info?.exists||(info.size!==undefined&&info.size<=0))return null;
+    // Use direct local file:// URI instead of giant Base64 strings to prevent Android Binder TransactionTooLargeException & OOM crashes on large CJK TTF/OTF fonts or HD wallpapers.
+    return toSafeFileUri(uri);
+   }catch{
+    return null;
+   }
+  };
+  Promise.all([resolveAsset(settings.font?.uri,'font'),resolveAsset(settings.image,'image')])
+   .then(([fontData,imageData])=>{if(active)setAssets({fontData,imageData});})
+   .catch(()=>{if(active)setAssets({fontData:null,imageData:null});});
+  return()=>{active=false;};
+ },[settings.font?.uri,settings.image]);
  const counts=bubbleCounts(book,chapter),countsKey=JSON.stringify(counts),countsRef=useRef(counts),batteryRef=useRef(null);countsRef.current=counts;
  const settingsKey=JSON.stringify(settings);
  const document=useMemo(()=>assets?readerDocument({title:book.title,chapterTitle:chapter.title,content:chapter.content,settings:{...settings,ttsSources:undefined,ttsSourceId:undefined,savedThemes:undefined,fonts:undefined},progress:book.progress||0,bubbles:counts,bookIndex:book.index,chapterCount:book.chapters.length,...assets}):null,[assets,book.id,settingsKey]);
@@ -64,5 +84,6 @@ export default forwardRef(function ReaderView({book,chapter,settings,onProgress,
  useEffect(()=>{if(Platform.OS==='web')return;let active=true;const update=level=>{if(!active)return;batteryRef.current=level>=0?level:null;command({type:'status',batteryLevel:batteryRef.current});};Battery.getBatteryLevelAsync().then(update).catch(()=>{});const listener=Battery.addBatteryLevelListener(event=>update(event.batteryLevel));return()=>{active=false;listener.remove();};},[]);
  useEffect(()=>{readyRef.current=false;if(!document)return;setError('');const timer=setTimeout(()=>{if(!readyRef.current)setError('阅读交互尚未就绪，请返回书架重新打开；可通过右上角菜单打开设置。');},10000);return()=>clearTimeout(timer);},[document]);
  if(!document)return <View style={{flex:1,justifyContent:'center'}}><ActivityIndicator color='#4D806F'/></View>;
- return <View style={{flex:1}}>{Platform.OS==='web'?React.createElement('iframe',{ref:view,srcDoc:document,title:'阅读正文',sandbox:'allow-scripts allow-same-origin',onLoad:()=>command(chapterRef.current),style:{border:0,width:'100%',height:'100%'}}):<WebView ref={view} source={{html:document,baseUrl:'about:blank'}} originWhitelist={['about:*']} onShouldStartLoadWithRequest={r=>r.url==='about:blank'||r.url.startsWith('data:')} onMessage={e=>receive(e.nativeEvent.data)} onLoadEnd={()=>{command(chapterRef.current);command({type:'bubbles',bubbles:countsRef.current});command({type:'status',batteryLevel:batteryRef.current});}} javaScriptEnabled allowFileAccess={false} scrollEnabled={true} bounces={false} style={{flex:1,backgroundColor:settings.background}} onError={e=>setError(e.nativeEvent.description)}/ >}{!!error&&<View pointerEvents='none' style={{position:'absolute',left:12,right:12,bottom:32,padding:12,borderRadius:12,backgroundColor:'#FFF4E8'}}><Text selectable style={{fontSize:13,color:'#6C3026'}}>{error}</Text></View>}</View>;
+ const localBaseUrl=Platform.OS==='web'?'about:blank':(FS.documentDirectory||'about:blank');
+ return <View style={{flex:1}}>{Platform.OS==='web'?React.createElement('iframe',{ref:view,srcDoc:document,title:'阅读正文',sandbox:'allow-scripts allow-same-origin',onLoad:()=>command(chapterRef.current),style:{border:0,width:'100%',height:'100%'}}):<WebView ref={view} source={{html:document,baseUrl:localBaseUrl}} originWhitelist={['about:*','file:*']} allowingReadAccessToURL={FS.documentDirectory||undefined} onShouldStartLoadWithRequest={r=>r.url==='about:blank'||r.url.startsWith('data:')||r.url.startsWith('file://')} onMessage={e=>receive(e.nativeEvent.data)} onLoadEnd={()=>{command(chapterRef.current);command({type:'bubbles',bubbles:countsRef.current});command({type:'status',batteryLevel:batteryRef.current});}} javaScriptEnabled allowFileAccess={true} allowFileAccessFromFileURLs={false} scrollEnabled={true} bounces={false} style={{flex:1,backgroundColor:settings.background}} onError={e=>setError(e.nativeEvent.description)}/ >}{!!error&&<View pointerEvents='none' style={{position:'absolute',left:12,right:12,bottom:32,padding:12,borderRadius:12,backgroundColor:'#FFF4E8'}}><Text selectable style={{fontSize:13,color:'#6C3026'}}>{error}</Text></View>}</View>;
 });

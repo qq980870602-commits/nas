@@ -1,5 +1,5 @@
 import {rankRoutes,routeFailure} from './route-health.mjs';
-import {parseReviewContent,reviewAddress} from './paragraphs.mjs';
+import {extractComicImages,parseReviewContent,reviewAddress} from './paragraphs.mjs';
 import {parseDocument} from 'htmlparser2';
 import {textContent} from 'domutils';
 
@@ -141,9 +141,10 @@ function requireId(value, label) {
   return String(value);
 }
 
-function mapBooks(items) {
-  return items.filter(x => x && x.book_id !== undefined && x.book_name && (!x.tab || x.tab === '小说')).map(x => {
-    const metadata = {book_id: requireId(x.book_id, '书籍 ID'), source: requireId(x.source, '来源平台'), tab: '小说', url: x.toc_url || ''};
+function mapBooks(items, fallbackTab = '小说') {
+  return items.filter(x => x && x.book_id !== undefined && x.book_name && (!x.tab || x.tab === '小说' || x.tab === '漫画')).map(x => {
+    const resolvedTab = x.tab === '漫画' || (!x.tab && fallbackTab === '漫画') ? '漫画' : '小说';
+    const metadata = {book_id: requireId(x.book_id, '书籍 ID'), source: requireId(x.source, '来源平台'), tab: resolvedTab, url: x.toc_url || ''};
     let coverUrl = '';
     try {
       const url = new URL(x.thumb_url);
@@ -154,11 +155,12 @@ function mapBooks(items) {
       author: String(x.author || ''),
       intro: plainText(String(x.abstract || '')),
       coverUrl,
-      category: String(x.category || x.tags || ''),
+      category: String(x.category || x.tags || (resolvedTab === '漫画' ? '漫画' : '')),
       wordCount: String(x.word_number ?? ''),
       status: String(x.status || ''),
       updatedAt: String(x.last_chapter_update_time || ''),
       latestChapter: String(x.last_chapter_title || ''),
+      contentType: resolvedTab === '漫画' ? 'comic' : 'novel',
       url: 'dahuilang:' + encodeURIComponent(JSON.stringify(metadata)),
       dahuilang: metadata
     };
@@ -169,8 +171,9 @@ function discoveryAddress(source, input, page = 1) {
   if (!Number.isInteger(page) || page < 1) throw new Error('页码必须为正整数');
   const {server} = dahuilangConfig(source);
   const url = new URL(String(input).replace(/\{\{page\}\}/g, String(page)), server);
-  if (url.origin !== server || url.pathname !== '/get_discover' || url.username || url.password || url.hash || url.searchParams.get('tab') !== '小说') {
-    throw new Error('暂不支持此发现入口，仅接受当前线路的小说推荐地址');
+  const tab = url.searchParams.get('tab');
+  if (url.origin !== server || url.pathname !== '/get_discover' || url.username || url.password || url.hash || !['小说', '漫画'].includes(tab)) {
+    throw new Error('暂不支持此发现入口，仅接受当前线路的小说或漫画推荐地址');
   }
   url.searchParams.set('page', String(page));
   return url;
@@ -297,15 +300,16 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
         }
       }
       if (!meta?.book_id || !meta.source) throw new Error('旧书籍缺少详情标识，请重新搜索这本书');
+      const effectiveTab = meta.tab === '漫画' ? '漫画' : '小说';
       const result = await request(source, '/detail', {
         method: 'POST',
         allowAnonymous: true,
-        query: {book_id: meta.book_id, source: meta.source, tab: '小说', variable: JSON.stringify({custom: ''})},
+        query: {book_id: meta.book_id, source: meta.source, tab: effectiveTab, variable: JSON.stringify({custom: ''})},
         body: {html: ''},
         form: true
       });
       if (!result.data || Array.isArray(result.data) || typeof result.data !== 'object') throw new Error('书籍详情响应不完整');
-      const parsed = mapBooks([{...result.data, book_id: result.data.book_id ?? meta.book_id, book_name: result.data.book_name || book.title, source: result.data.source || meta.source}])[0];
+      const parsed = mapBooks([{...result.data, book_id: result.data.book_id ?? meta.book_id, book_name: result.data.book_name || book.title, source: result.data.source || meta.source, tab: result.data.tab || effectiveTab}], effectiveTab)[0];
       if (!parsed) throw new Error('书籍详情缺少名称或来源');
       return {...book, ...parsed, infoFetchedAt: Date.now()};
     },
@@ -317,7 +321,8 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     },
     async search(source, keyword, page = 1) {
       const config = dahuilangConfig(source);
-      const parsed = parseDahuilangSearchQuery(keyword, config.platform, '小说');
+      const defaultTab = config.contentType === '漫画' ? '漫画' : '小说';
+      const parsed = parseDahuilangSearchQuery(keyword, config.platform, defaultTab);
       const result = await request(source, '/search', {
         allowAnonymous: true,
         query: {
@@ -329,13 +334,15 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
         }
       });
       if (!Array.isArray(result.data)) throw new Error('搜索响应缺少书籍列表');
-      return mapBooks(result.data);
+      return mapBooks(result.data, parsed.tab);
     },
-    async discoveryCategories(source, {platform, channel = '男频'} = {}) {
-      platform = platform || dahuilangConfig(source).platform;
+    async discoveryCategories(source, {platform, channel = '男频', tab} = {}) {
+      const cfg = dahuilangConfig(source);
+      platform = platform || cfg.platform;
       if (platform === '全部' || platform.includes(',')) platform = '番茄';
+      const effectiveTab = (tab || cfg.contentType) === '漫画' ? '漫画' : '小说';
       if (!['男频', '女频'].includes(channel)) throw new Error('请选择男频或女频');
-      const result = await request(source, '/discovestyle', {allowAnonymous: true, query: {source: platform, source_type: channel, tab: '小说'}});
+      const result = await request(source, '/discovestyle', {allowAnonymous: true, query: {source: platform, source_type: channel, tab: effectiveTab}});
       if (!Array.isArray(result.data)) throw new Error('发现响应缺少分类列表');
       const seen = new Set();
       let group = '推荐';
@@ -358,24 +365,26 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
     },
     async discover(source, entry, page = 1) {
       const url = discoveryAddress(source, entry.url, page);
+      const entryTab = url.searchParams.get('tab') === '漫画' ? '漫画' : '小说';
       const result = await request(source, url.pathname, {allowAnonymous: true, query: Object.fromEntries(url.searchParams)});
       if (!Array.isArray(result.data)) throw new Error('推荐响应缺少书籍列表');
-      return mapBooks(result.data);
+      return mapBooks(result.data, entryTab);
     },
     async catalog(source, book) {
       const meta = book.dahuilang;
       if (!meta?.book_id || !meta.source) throw new Error('大灰狼书籍信息不完整，请重新搜索并添加');
+      const effectiveTab = meta.tab === '漫画' ? '漫画' : '小说';
       const result = await request(source, '/catalog', {
         method: 'POST',
         allowAnonymous: true,
-        query: {book_id: meta.book_id, source: meta.source, tab: '小说', variable: JSON.stringify({custom: ''})},
+        query: {book_id: meta.book_id, source: meta.source, tab: effectiveTab, variable: JSON.stringify({custom: ''})},
         body: {html: ''},
         form: true
       });
       if (!Array.isArray(result.data)) throw new Error('目录响应缺少章节列表');
       const chapters = result.data.filter(x => x && x.source !== '卷' && x.item_id !== undefined && x.title).map(x => {
-        const metadata = {...meta, item_id: requireId(x.item_id, '章节 ID'), title: String(x.title), source: x.source || meta.source, url: x.toc_url || ''};
-        return {title: metadata.title, url: 'dahuilang:' + encodeURIComponent(JSON.stringify(metadata)), dahuilang: metadata};
+        const metadata = {...meta, tab: effectiveTab, item_id: requireId(x.item_id, '章节 ID'), title: String(x.title), source: x.source || meta.source, url: x.toc_url || ''};
+        return {title: metadata.title, url: 'dahuilang:' + encodeURIComponent(JSON.stringify(metadata)), dahuilang: metadata, ...(effectiveTab === '漫画' ? {isComic: true} : {})};
       });
       if (!chapters.length) throw new Error('目录为空，可能是访问权限或平台返回异常');
       return chapters;
@@ -402,26 +411,60 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
       const meta = chapter.dahuilang;
       if (!meta?.item_id || !meta.source) throw Error('章节信息不完整，请重新加载书籍');
       const cfg = dahuilangConfig(source);
+      const effectiveTab = meta.tab === '漫画' || chapter.isComic ? '漫画' : '小说';
       const result = await request(source, '/content', {
         method: 'POST',
-        query: cfg.enableReviews ? {review: '1'} : undefined,
-        body: {html: '', item_id: meta.item_id, source: meta.source, tab: '小说', tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '阅读神评表情', god: cfg.enableReviews}
+        query: cfg.enableReviews && effectiveTab === '小说' ? {review: '1'} : undefined,
+        body: {html: '', item_id: meta.item_id, source: meta.source, tab: effectiveTab, tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '阅读神评表情', god: cfg.enableReviews && effectiveTab === '小说'}
       });
+      const rawContent = result.content ?? result.data?.content ?? result.images ?? result.data?.images;
+      if (effectiveTab === '漫画') {
+        const images = extractComicImages(rawContent, cfg.server);
+        if (!images.length) throw Error(String(result.msg || '未解析到漫画图片，请检查登录或会员权限'));
+        return {
+          content: images.map((_, i) => `[漫画第 ${i + 1} 页]`).join('\n'),
+          images,
+          isComic: true,
+          communityReviews: [],
+          communityLoaded: true,
+          communityVersion: 2,
+          communityError: null
+        };
+      }
       if (typeof result.content !== 'string' || !result.content.trim()) throw Error(String(result.msg || '正文为空，请检查访问权限'));
       const parsed = parseReviewContent(result.content, cfg.server, meta);
-      if (!parsed.content) throw Error('本章节没有可显示的正文');
+      if (!parsed.content) {
+        const fallbackImages = extractComicImages(result.content, cfg.server);
+        if (fallbackImages.length) {
+          return {
+            content: fallbackImages.map((_, i) => `[漫画第 ${i + 1} 页]`).join('\n'),
+            images: fallbackImages,
+            isComic: true,
+            communityReviews: [],
+            communityLoaded: true,
+            communityVersion: 2,
+            communityError: null
+          };
+        }
+        throw Error('本章节没有可显示的正文');
+      }
       return {...parsed, communityVersion: 2, communityError: null};
     },
     async chapterText(source, chapter) {
       const meta = chapter.dahuilang;
       if (!meta?.item_id || !meta.source) throw new Error('章节信息不完整，请重新加载书籍');
+      const effectiveTab = meta.tab === '漫画' || chapter.isComic ? '漫画' : '小说';
       const result = await request(source, '/content', {
         method: 'POST',
-        body: {html: '', item_id: meta.item_id, source: meta.source, tab: '小说', tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '众阅', god: false}
+        body: {html: '', item_id: meta.item_id, source: meta.source, tab: effectiveTab, tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '众阅', god: false}
       });
       if (typeof result.content !== 'string' || !result.content.trim()) throw new Error(String(result.msg || '正文为空，请检查登录及付费权限'));
       const content = plainText(result.content);
-      if (!content) throw new Error('本章节没有可显示的文字正文');
+      if (!content) {
+        const fallbackImages = extractComicImages(result.content, dahuilangConfig(source).server);
+        if (fallbackImages.length) return fallbackImages.map((_, i) => `[漫画第 ${i + 1} 页]`).join('\n');
+        throw new Error('本章节没有可显示的文字正文');
+      }
       return content;
     }
   };
