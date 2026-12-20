@@ -28,7 +28,7 @@ import ParagraphNotes from './src/ParagraphNotes.jsx';
 import {isDahuilang} from './src/dahuilang.mjs';
 import ReaderView from './src/ReaderView.jsx';
 import ComicReaderView from './src/ComicReaderView.jsx';
-import {FONT_MAX_BYTES, IMAGE_MAX_BYTES, inferAssetExtension, validateFontHeaderBytes} from './src/media-safety.mjs';
+import {FONT_MAX_BYTES, IMAGE_MAX_BYTES, inferAssetExtension, rebaseDocumentUri, resolveUiFontFamily, validateFontHeaderBytes} from './src/media-safety.mjs';
 import {createSpeechController} from './src/speech-controller.js';
 import {parseTtsSources} from './src/tts.mjs';
 import Home from './src/Home.jsx';
@@ -130,7 +130,6 @@ function ReaderApp() {
     [sourceText, setSourceText] = useState('');
   const [sourceUrl, setSourceUrl] = useState('https://sy.langge.uk/api/download/安卓阅读app-大灰狼融合5.0(vip完全版).json');
   const [fontReady, setFontReady] = useState(null),
-    [uiFontReady,setUiFontReady]=useState(null),
     [speaking, setSpeaking] = useState(false);
   const speechToken = useRef(0);
   const speechController=useRef(null);if(!speechController.current)speechController.current=createSpeechController();
@@ -283,7 +282,7 @@ function ReaderApp() {
     try {
       return await chapterData(activeSource, c);
     } catch (error) {
-      if (!isDahuilang(activeSource)) throw error;
+      if (!isDahuilang(activeSource) || c?.isComic || c?.dahuilang?.tab === '漫画') throw error;
       return {
         content: c.content || await chapterText(activeSource, c),
         communityReviews: c.communityReviews || [],
@@ -410,46 +409,33 @@ function ReaderApp() {
       }
     })();
   }, []);
+  const persistLibraryNow = (snapshotObj = dataRef.current) => {
+    if (!saveAllowed.current) return;
+    const snapshot = JSON.stringify(snapshotObj);
+    saveQueue.current = saveQueue.current.then(async () => {
+      if (Platform.OS === 'web') {
+        globalThis.localStorage?.setItem(WEB_LIBRARY_KEY, snapshot);
+        return;
+      }
+      await FS.writeAsStringAsync(LIBRARY + '.tmp', snapshot);
+      await FS.moveAsync({
+        from: LIBRARY + '.tmp',
+        to: LIBRARY
+      });
+    }).catch(e => Alert.alert('保存失败', e.message));
+  };
   useEffect(() => {
     if (!ready || !saveAllowed.current) return;
-    const timer = setTimeout(() => {
-      const snapshot = JSON.stringify(data);
-      saveQueue.current = saveQueue.current.then(async () => {
-        if (Platform.OS === 'web') {
-          globalThis.localStorage?.setItem(WEB_LIBRARY_KEY, snapshot);
-          return;
-        }
-        await FS.writeAsStringAsync(LIBRARY + '.tmp', snapshot);
-        await FS.moveAsync({
-          from: LIBRARY + '.tmp',
-          to: LIBRARY
-        });
-      }).catch(e => Alert.alert('保存失败', e.message));
-    }, 350);
+    const timer = setTimeout(() => persistLibraryNow(data), 1500);
     return () => clearTimeout(timer);
   }, [data, ready]);
   useEffect(() => {
-    let alive = true;
-    const f = settings.uiFontDefinition;
-    if (!f?.name || !f?.uri) { setUiFontReady(null); return; }
-    (async () => {
-      try {
-        if (Platform.OS !== 'web') {
-          const info = await FS.getInfoAsync(f.uri);
-          if (!info?.exists) { if (alive) setUiFontReady(null); return; }
-        }
-        if (Font.isLoaded?.(f.name)) {
-          if (alive) setUiFontReady(f.name);
-          return;
-        }
-        await Font.loadAsync({[f.name]: f.uri});
-        if (alive) setUiFontReady(f.name);
-      } catch {
-        if (alive) setUiFontReady(null);
-      }
-    })();
-    return () => { alive = false; };
-  }, [settings.uiFontDefinition?.name, settings.uiFontDefinition?.uri]);
+    if (!ready) return;
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'active') persistLibraryNow(dataRef.current);
+    });
+    return () => sub.remove();
+  }, [ready]);
   useEffect(() => {
     const f = settings.font;
     if (!f?.name || !f?.uri) {
@@ -459,8 +445,9 @@ function ReaderApp() {
     let valid = true;
     (async () => {
       try {
+        const resolvedUri = Platform.OS === 'web' ? f.uri : rebaseDocumentUri(f.uri, FS.documentDirectory || '');
         if (Platform.OS !== 'web') {
-          const info = await FS.getInfoAsync(f.uri);
+          const info = await FS.getInfoAsync(resolvedUri);
           if (!info?.exists || (info.size !== undefined && info.size <= 0)) {
             if (valid) setFontReady(null);
             return;
@@ -470,7 +457,7 @@ function ReaderApp() {
           if (valid) setFontReady(f.name);
           return;
         }
-        await Font.loadAsync({[f.name]: f.uri});
+        await Font.loadAsync({[f.name]: resolvedUri});
         if (valid) setFontReady(f.name);
       } catch (e) {
         if (valid) {
@@ -883,7 +870,11 @@ function ReaderApp() {
   };
   const commitAddOnline = async (item, resolved, readNow, startIndex, knownChapters) => {
     let info = item;
-    if (!item.infoFetchedAt || Date.now() - item.infoFetchedAt > 300000) {
+    const needsBlockingInfo = !knownChapters?.length
+      && !isDahuilang(resolved)
+      && (!item.title || (!!resolved.ruleBookInfo?.tocUrl && !item.tocUrl))
+      && (!item.infoFetchedAt || Date.now() - item.infoFetchedAt > 300000);
+    if (needsBlockingInfo) {
       try { info = await bookInfo(resolved, item); } catch (err) {
         if (isCloudflareChallengeError(err)) throw err;
       }
@@ -912,6 +903,11 @@ function ReaderApp() {
       if (d.books.some(x => x.originUrl === b.originUrl && x.source?.bookSourceUrl === resolved.bookSourceUrl)) return d;
       return {...d, books: [b, ...d.books]};
     });
+    if (!needsBlockingInfo && (!info.infoFetchedAt || Date.now() - info.infoFetchedAt > 300000) && !info.intro) {
+      bookInfo(resolved, info).then(fresh => {
+        if (fresh) updateBook(b.id, metadataPatch(fresh));
+      }).catch(() => {});
+    }
     if (readNow) {
       setToolbarVisible(settings.readerStyle !== '极简');
       setChapterLoadError('');
@@ -1072,7 +1068,8 @@ function ReaderApp() {
     updateSettings(config);
     Alert.alert('主题已导入');
   });
-  const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · {(settings.fonts||[]).length} 个自定义字体</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>updateSettings({font:(settings.fonts||[]).find(f=>f.name===name)||null})}/><Choice items={[[1,'＋ 导入 TTF / OTF']]} onChange={()=>run(()=>pick('font'))}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})})}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>移除只取消字体列表引用，不影响书架。</Text></View>;
+  const activeUiFont = resolveUiFontFamily(settings, fontReady);
+  const fontPanel=<View style={{gap:12}}><Text style={s.label}>字体管理 · 当前：{settings.font?(settings.font.label||settings.font.name):'系统字体'}</Text><Choice items={[[null,'系统字体'],...(settings.fonts||[]).map(f=>[f.name,f.label||f.name])]} value={settings.font?.name||null} onChange={name=>{const next=(settings.fonts||[]).find(f=>f.name===name)||null;if(!next)setFontReady(null);updateSettings({font:next});}}/><Choice items={[[1,'＋ 导入 TTF / OTF'],[2,settings.uiFont?'界面同步此字体：开':'界面同步此字体：关']]} onChange={v=>v===1?run(()=>pick('font')):updateSettings({uiFont:!settings.uiFont})}/>{(settings.fonts||[]).map(f=><View key={f.name} style={{flexDirection:'row',alignItems:'center',gap:10}}><Text style={{flex:1,color:'#45665F'}}>{f.label||f.name}</Text><Button disabled={!!f.bundled} onPress={()=>{if(settings.font?.name===f.name)setFontReady(null);updateSettings({fonts:(settings.fonts||[]).filter(x=>x.name!==f.name),...(settings.font?.name===f.name?{font:null}:{})});}}>{f.bundled?'内置':'移除'}</Button></View>)}<Text style={{color:'#688077',fontSize:12}}>选“系统字体”或导入新 TTF/OTF 后，正文和界面（开启同步时）会立即替换，不再强行显示内置中性字。</Text></View>;
   const renderSettings=initialTab=><ReaderSettings initialTab={initialTab} settings={settings} update={updateSettings} pickImage={kind=>run(()=>pick(kind))} fontReady={fontReady} fontPanel={fontPanel} voices={voices} speaking={speaking} onTestSpeech={testSpeech} onImportTts={importTts} onImportTtsFile={importTtsFile} onExport={exportTheme} onImport={importTheme}/>;
   const settingView=renderSettings('主题'),speechSettings=renderSettings('朗读');
   const updateSheet = (
@@ -1128,8 +1125,8 @@ function ReaderApp() {
   if (book) {
     const isLastChapter = book.index >= book.chapters.length - 1;
     const isBookmarked = (book.bookmarks || []).includes(book.index);
-    const isComicBook = !!(book.contentType === 'comic' || book.dahuilang?.tab === '漫画' || chapter?.isComic || (Array.isArray(chapter?.images) && chapter.images.length > 0));
-    return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><SafeAreaView style={[s.root, {
+    const isComicBook = chapter?.isComic === false ? false : !!(book.contentType === 'comic' || book.dahuilang?.tab === '漫画' || chapter?.isComic || (Array.isArray(chapter?.images) && chapter.images.length > 0));
+    return <AppearanceProvider settings={{...settings,uiFontFamily:activeUiFont}}><SafeAreaView style={[s.root, {
       backgroundColor: readerColors.background
     }]}><StatusBar hidden={settings.showStatusBar===false} style={systemScheme==='dark'&&settings.followSystem||['#202623','#1D2237','#1C3027'].includes(readerColors.background)?'light':'dark'} />
     {toolbarVisible && (
@@ -1174,6 +1171,9 @@ function ReaderApp() {
           key={book.id}
           book={book}
           chapter={chapter}
+          error={chapterLoadError}
+          onRetry={() => run(() => loadChapter(book, book.index))}
+          onSwitchSource={book.source ? () => setSwitchTarget(book) : undefined}
           onProgress={progress => { const n = Date.now(); if (n - lastSave.current > 400) { lastSave.current = n; updateBook(book.id, {progress}); } }}
           onChapter={direction => goChapter(book.index + direction)}
           onMenu={() => setToolbarVisible(v => !v)}
@@ -1181,7 +1181,7 @@ function ReaderApp() {
       ) : (
         <ReaderView key={book.id} ref={reader} book={book} chapter={chapter} settings={{...settings,...readerColors,speechHighlight:systemScheme==='dark'?settings.speechHighlightDark:settings.speechHighlightLight}} controlsActive={!panel&&!detailTarget} volumeActive={!speaking} onProgress={progress=>{const n=Date.now();if(n-lastSave.current>400){lastSave.current=n;updateBook(book.id,{progress});}}} onParagraph={index=>{lastParagraph.current=index;}} onBubble={index=>{setAnnotationIndex(index);setPanel('段落批注');}} onChapter={direction=>goChapter(book.index+direction)} onExit={()=>setBookId(null)} onMenu={()=>setToolbarVisible(v=>!v)}/>
       )}
-      {!!chapterLoadError && !chapter?.content && (
+      {!isComicBook && !!chapterLoadError && !chapter?.content && (
         <View style={s.chapterErrCard}>
           <Text style={s.chapterErrTitle}>本章加载失败：{chapterLoadError}</Text>
           <View style={s.row}>
@@ -1326,7 +1326,7 @@ function ReaderApp() {
     sources: d.sources.map(s => s.bookSourceUrl === selected.bookSourceUrl ? {...s, dahuilang: config} : s),
     books: d.books.map(b => b.source?.bookSourceUrl === selected.bookSourceUrl ? {...b, source: {...b.source, dahuilang: config}} : b)
   }));
-  return <AppearanceProvider settings={{...settings,uiFontFamily:fontReady||uiFontReady}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} onAddBookByUrl={addBookByUrl} onVerifySource={(src, onDone) => {
+  return <AppearanceProvider settings={{...settings,uiFontFamily:activeUiFont}}><Home availableUpdate={availableUpdate} onOpenUpdate={() => setUpdateSheetOpen(true)} onAddBookByUrl={addBookByUrl} onVerifySource={(src, onDone) => {
     const verifyUrl = src?.bookSourceUrl || '';
     if (!/^https?:\/\//i.test(verifyUrl)) { Alert.alert('无需验证', '该书源未配置网页地址'); return; }
     setVerifyTarget({url: verifyUrl, title: `${src.bookSourceName || '书源'} 网页验证与原站`, source: src, retry: typeof onDone === 'function' ? onDone : undefined});

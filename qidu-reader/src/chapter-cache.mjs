@@ -2,10 +2,16 @@ import {cacheLimit} from './reading-policy.mjs';
 export const COMMUNITY_VERSION = 2;
 
 export function needsReviews(book, chapter) {
+  if (book.contentType === 'comic' || book.dahuilang?.tab === '漫画' || chapter.isComic) return false;
   return /大灰狼/.test(book.source?.bookSourceName || '')
     && (chapter.communityVersion !== COMMUNITY_VERSION
       || chapter.communityLoaded === false
       || chapter.cacheSourceOrigin !== (book.source?.dahuilang?.server || ''));
+}
+
+export function needsComicImages(book, chapter) {
+  const expectsComic = (book.contentType === 'comic' || book.dahuilang?.tab === '漫画' || chapter.isComic === true) && chapter.isComic !== false;
+  return expectsComic && (!Array.isArray(chapter.images) || chapter.images.length === 0);
 }
 
 export function createChapterCache({getBook, patchChapter, fetchChapter, onStatus = () => {}, throttleMs = 0}) {
@@ -16,7 +22,7 @@ export function createChapterCache({getBook, patchChapter, fetchChapter, onStatu
   async function ensure(bookId, index, {force = false} = {}) {
     const book = getBook(bookId), chapter = book?.chapters[index];
     if (!book?.source || !chapter) return chapter;
-    if (!force && chapter.content && !needsReviews(book, chapter)) return chapter;
+    if (!force && chapter.content && !needsReviews(book, chapter) && !needsComicImages(book, chapter)) return chapter;
     const id = key(book, index);
     if (inFlight.has(id)) return inFlight.get(id);
     const task = (async () => {

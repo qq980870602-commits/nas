@@ -42,7 +42,14 @@ async function secureDelete(key) {
   return SecureStore.deleteItemAsync(key);
 }
 
-export async function readAllDahuilangSessions() {
+let sessionMapCache = null;
+
+export function clearDahuilangSessionMemoryCache() {
+  sessionMapCache = null;
+}
+
+export async function readAllDahuilangSessions({force = false} = {}) {
+  if (!force && sessionMapCache) return {...sessionMapCache};
   const map = {};
   try {
     const raw = await secureGet(DAHUILANG_SESSIONS_KEY);
@@ -56,20 +63,17 @@ export async function readAllDahuilangSessions() {
       if (parsed?.server && parsed?.token && !map[parsed.server]) map[parsed.server] = parsed;
     }
   } catch {}
-  return map;
+  sessionMapCache = map;
+  return {...map};
 }
 
 export async function readDahuilangSession(source) {
-  if (source?.dahuilang?.server) {
-    try {
-      const all = await secureGet(DAHUILANG_SESSIONS_KEY);
-      const stored = JSON.parse(all || '{}')[source.dahuilang.server];
-      if (stored?.token) return stored;
-    } catch {}
-  }
-  const saved = await secureGet(DAHUILANG_SESSION_KEY);
-  if (!saved) return null;
-  try { return JSON.parse(saved); } catch { return null; }
+  const map = await readAllDahuilangSessions();
+  const targetServer = source?.dahuilang?.server;
+  if (targetServer && map[targetServer]?.token) return map[targetServer];
+  const entries = Object.values(map).filter(x => x?.token);
+  if (entries.length === 1 && (!targetServer || entries[0].server === targetServer)) return entries[0];
+  return targetServer ? (map[targetServer] || null) : (entries[0] || null);
 }
 
 async function deviceId() {
@@ -157,6 +161,7 @@ export default function DahuilangAccount({source, onConfig}) {
         }
       }
       await secureSet(DAHUILANG_SESSIONS_KEY, JSON.stringify(all));
+      sessionMapCache = {...all};
       setSessions(all);
       onConfig({...config, sessionVersion: Date.now()});
       Alert.alert(
@@ -236,6 +241,7 @@ export default function DahuilangAccount({source, onConfig}) {
     try {
       await secureDelete(DAHUILANG_SESSION_KEY);
       await secureDelete(DAHUILANG_SESSIONS_KEY);
+      sessionMapCache = {};
       setSessions({});
       onConfig({...config, sessionVersion: Date.now()});
       Alert.alert('已清除登录', '本机保存的大灰狼会话已全部清除');

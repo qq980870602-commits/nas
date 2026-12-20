@@ -15,12 +15,28 @@ export function parseReviewContent(html,server,meta={}){
  walk(doc.children);for(const token of tokens){if(token.block){append(getOuterHTML(token.block));attach(findAll(n=>n.type==='tag'&&n.name==='comment',[token.block])[0]);}else if(token.comment)attach(token.comment);else append(token.text);}
  return {content:paragraphs.join('\n\n'),communityReviews,communityLoaded:true};
 }
- export function extractComicImages(raw, baseUrl = '') {
+export function stripLegadoImageOption(candidate = '') {
+  let clean = String(candidate || '').trim().replace(/&amp;/gi, '&');
+  if (!clean) return {url: '', headers: null};
+  let headers = null;
+  const optIdx = clean.indexOf(',{');
+  if (optIdx > 0) {
+    const optRaw = clean.slice(optIdx + 1).trim();
+    clean = clean.slice(0, optIdx).trim();
+    try {
+      const parsed = JSON.parse(optRaw.replace(/'/g, '"'));
+      if (parsed && typeof parsed.headers === 'object' && parsed.headers) headers = parsed.headers;
+    } catch {}
+  }
+  return {url: clean, headers};
+}
+
+export function extractComicImages(raw, baseUrl = '') {
   const out = [];
   const seen = new Set();
   const pushUrl = candidate => {
-    const clean = String(candidate || '').trim();
-    if (!clean || /^data:image\/svg/i.test(clean)) return;
+    const {url: clean} = stripLegadoImageOption(candidate);
+    if (!clean || /^data:image\/svg/i.test(clean) || /\/chapter_review_svg\b/i.test(clean)) return;
     try {
       const resolved = baseUrl ? new URL(clean, baseUrl) : new URL(clean);
       if (!['https:', 'http:'].includes(resolved.protocol) || resolved.username || resolved.password) return;
@@ -48,12 +64,17 @@ export function parseReviewContent(html,server,meta={}){
   const doc = parseDocument(str, {recognizeSelfClosing: true});
   for (const img of findAll(n => n.type === 'tag' && n.name === 'img', doc.children)) {
     const a = img.attribs || {};
-    pushUrl(a['data-original'] || a['data-src'] || a['data-url'] || a.src);
+    pushUrl(a['data-original'] || a['data-src'] || a['data-url'] || a['data-echo'] || a['lazy-src'] || a.src);
+  }
+  if (!out.length) {
+    for (const m of str.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/gi)) {
+      pushUrl(m[1]);
+    }
   }
   if (!out.length) {
     for (const line of str.split(/[\r\n]+/)) {
       const trimmed = line.trim();
-      if (/^https?:\/\/\S+$/i.test(trimmed)) pushUrl(trimmed);
+      if (/^https?:\/\/\S+/i.test(trimmed)) pushUrl(trimmed);
     }
   }
   return out;

@@ -179,7 +179,7 @@ function discoveryAddress(source, input, page = 1) {
   return url;
 }
 
-export function createDahuilangClient({fetcher = (...args) => fetch(...args), sessionProvider = async () => null, timeout = 15000} = {}) {
+export function createDahuilangClient({fetcher = (...args) => fetch(...args), sessionProvider = async () => null, timeout = 10000} = {}) {
   async function request(source, path, {method = 'GET', query, body, session, publicRequest = false, allowAnonymous = false, form = false, rawResult = false} = {}) {
     const {server} = dahuilangConfig(source);
     if (!publicRequest) {
@@ -267,10 +267,10 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
       if (!res.handoff) throw new Error(String(res.msg || '获取后台免登链接失败'));
       return `${server}/source_login_handoff?code=${encodeURIComponent(res.handoff)}`;
     },
-    async checkHealth(source) {
+    async checkHealth(source, probeTimeout = 4000) {
       const {server} = dahuilangConfig(source);
       const start = Date.now();
-      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 6000);
+      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), probeTimeout);
       try {
         const resp = await fetcher(new URL('/health', server).href, {
           method: 'GET',
@@ -417,19 +417,27 @@ export function createDahuilangClient({fetcher = (...args) => fetch(...args), se
         query: cfg.enableReviews && effectiveTab === '小说' ? {review: '1'} : undefined,
         body: {html: '', item_id: meta.item_id, source: meta.source, tab: effectiveTab, tone_id: '4', variable: JSON.stringify({custom: ''}), version: '4.11.5.1', app: '阅读神评表情', god: cfg.enableReviews && effectiveTab === '小说'}
       });
-      const rawContent = result.content ?? result.data?.content ?? result.images ?? result.data?.images;
+      const rawContent = result.content ?? result.data?.content ?? result.images ?? result.data?.images ?? (Array.isArray(result.data) ? result.data : undefined);
       if (effectiveTab === '漫画') {
         const images = extractComicImages(rawContent, cfg.server);
-        if (!images.length) throw Error(String(result.msg || '未解析到漫画图片，请检查登录或会员权限'));
-        return {
-          content: images.map((_, i) => `[漫画第 ${i + 1} 页]`).join('\n'),
-          images,
-          isComic: true,
-          communityReviews: [],
-          communityLoaded: true,
-          communityVersion: 2,
-          communityError: null
-        };
+        if (images.length) {
+          return {
+            content: images.map((_, i) => `[漫画第 ${i + 1} 页]`).join('\n'),
+            images,
+            isComic: true,
+            communityReviews: [],
+            communityLoaded: true,
+            communityVersion: 2,
+            communityError: null
+          };
+        }
+        if (typeof result.content === 'string' && result.content.trim()) {
+          const parsedText = parseReviewContent(result.content, cfg.server, meta);
+          if (parsedText.content && parsedText.content.length >= 60 && !/请先登录|会员|权限|vip|失败|错误/i.test(parsedText.content.slice(0, 40))) {
+            return {...parsedText, isComic: false, images: [], communityVersion: 2, communityError: null};
+          }
+        }
+        throw Error(String(result.msg || '未解析到漫画图片，请检查大灰狼登录/VIP权限或换其他漫画来源'));
       }
       if (typeof result.content !== 'string' || !result.content.trim()) throw Error(String(result.msg || '正文为空，请检查访问权限'));
       const parsed = parseReviewContent(result.content, cfg.server, meta);
@@ -482,14 +490,15 @@ export function resetDahuilangRouteCache(sourceId) {
   else rankings.clear();
 }
 
-export async function measureDahuilangRoutes(source, {force = false} = {}) {
+export async function measureDahuilangRoutes(source, {force = false, fetcher} = {}) {
   const id = source.bookSourceUrl;
   if (!force && inflight.has(id)) return inflight.get(id);
   const servers = dahuilangServers(source).filter(server => server.startsWith('https:') || server === source.dahuilang?.server);
+  const probeClient = createDahuilangClient({...(fetcher ? {fetcher} : {}), timeout: 2500});
   const task = rankRoutes(servers, {
     probe: async server => {
-      const result = await createDahuilangClient({timeout: 4500}).discoveryCategories({...source, dahuilang: {...source.dahuilang, server}}, {platform: '番茄'});
-      if (!result.length) throw Error('未返回有效分类');
+      const health = await probeClient.checkHealth({...source, dahuilang: {...source.dahuilang, server}}, 2500);
+      if (!health.ok) throw Error(health.error || '线路不可用');
     }
   }).then(rows => {
     rankings.set(id, {rows, at: Date.now()});
@@ -503,47 +512,72 @@ export async function measureDahuilangRoutes(source, {force = false} = {}) {
 
 const DIRECT_METHODS = new Set(['login', 'communityPage', 'userInfo', 'clearDevices', 'handoffUrl', 'checkHealth']);
 
-export const dahuilangClient = new Proxy(rawClient, {
-  get(target, key) {
-    const method = target[key];
-    if (typeof method !== 'function' || DIRECT_METHODS.has(key)) return method;
-    return async (source, ...args) => {
-      if (source.dahuilang?.autoRoute === false) return method(source, ...args);
-      const privateRequest = key === 'chapterData' || key === 'chapterText';
-      const cache = rankings.get(source.bookSourceUrl);
-      const hasFreshAvailable = cache && Date.now() - cache.at < 300000 && cache.rows.some(r => r.available);
-      const rows = hasFreshAvailable ? cache.rows : await measureDahuilangRoutes(source, {force: !hasFreshAvailable});
-      let candidates = rows.filter(r => r.available).map(r => r.server);
-      const current = dahuilangConfig(source).server;
-      if (privateRequest) {
-        const allowed = [];
-        for (const server of candidates) {
-          const session = await sessionProvider({...source, dahuilang: {...source.dahuilang, server}});
-          if (session?.server === server && session.token) allowed.push(server);
-        }
-        candidates = allowed;
-      }
-      if (!candidates.length) candidates = [current];
-      let last;
-      for (const server of candidates) {
-        const selected = {...source, dahuilang: {...source.dahuilang, server}};
-        try {
+export function createSmartDahuilangClient(client, {getSession = source => sessionProvider(source), onRouteChange = (id, patch) => routeListener(id, patch), measureRoutes = measureDahuilangRoutes} = {}) {
+  return new Proxy(client, {
+    get(target, key) {
+      const method = target[key];
+      if (typeof method !== 'function' || DIRECT_METHODS.has(key)) return method;
+      return async (source, ...args) => {
+        if (source.dahuilang?.autoRoute === false) return method(source, ...args);
+        const privateRequest = key === 'chapterData' || key === 'chapterText';
+        const current = dahuilangConfig(source).server;
+        const knownServers = dahuilangServers(source);
+        const invokeOn = async server => {
+          const selected = {...source, dahuilang: {...source.dahuilang, server}};
           const callArgs = [...args];
           if (key === 'discover' && callArgs[0]?.url) {
             const u = new URL(callArgs[0].url, current);
-            if (dahuilangServers(source).includes(u.origin)) callArgs[0] = {...callArgs[0], url: u.pathname + u.search};
+            if (knownServers.includes(u.origin)) callArgs[0] = {...callArgs[0], url: u.pathname + u.search};
           }
           const value = await method(selected, ...callArgs);
-          if (server !== current) routeListener(source.bookSourceUrl, {server});
+          if (server !== current) onRouteChange(source.bookSourceUrl, {server});
           return value;
+        };
+
+        // Fast path: send directly to the active/cached server with ZERO blocking route probes!
+        const cache = rankings.get(source.bookSourceUrl);
+        const freshAvailable = cache && Date.now() - cache.at < 300000 ? cache.rows.filter(r => r.available).map(r => r.server) : [];
+        let primary = current;
+        if (freshAvailable.length && !freshAvailable.includes(current)) {
+          primary = freshAvailable[0];
+        }
+        const tried = new Set();
+        let last;
+        try {
+          tried.add(primary);
+          return await invokeOn(primary);
         } catch (e) {
           last = e;
           if (!routeFailure(e)) throw e;
-          const row = rows.find(r => r.server === server);
-          if (row) row.available = false;
+          const cachedRow = cache?.rows?.find(r => r.server === primary);
+          if (cachedRow) cachedRow.available = false;
         }
-      }
-      throw Error((last?.message || '没有可用线路') + (privateRequest ? '；请登录当前线路或开启同步官方 HTTPS 线路。' : ''));
-    };
-  }
-});
+
+        // Failover path: only measure routes when the primary server actually fails!
+        const rows = await measureRoutes(source, {force: true});
+        let candidates = rows.filter(r => r.available && !tried.has(r.server)).map(r => r.server);
+        if (privateRequest && candidates.length) {
+          const checked = await Promise.all(candidates.map(async server => {
+            const session = await getSession({...source, dahuilang: {...source.dahuilang, server}});
+            return session?.server === server && session.token ? server : null;
+          }));
+          candidates = checked.filter(Boolean);
+        }
+        for (const server of candidates) {
+          tried.add(server);
+          try {
+            return await invokeOn(server);
+          } catch (e) {
+            last = e;
+            if (!routeFailure(e)) throw e;
+            const row = rows.find(r => r.server === server);
+            if (row) row.available = false;
+          }
+        }
+        throw Error((last?.message || '没有可用线路') + (privateRequest ? '；请登录当前线路或开启同步官方 HTTPS 线路。' : ''));
+      };
+    }
+  });
+}
+
+export const dahuilangClient = createSmartDahuilangClient(rawClient);

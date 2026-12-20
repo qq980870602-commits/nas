@@ -50,3 +50,49 @@ export function toSafeFileUri(uri = '') {
   }
   return raw;
 }
+
+export function resolveUiFontFamily(settings, fontReady) {
+  if (!settings?.uiFont) return null;
+  if (!settings?.font?.name) return null;
+  return fontReady || null;
+}
+
+export function fontMimeFormat(uri = '') {
+  const clean = String(uri || '').split(/[?#]/)[0].toLowerCase();
+  return clean.endsWith('.otf') ? 'opentype' : 'truetype';
+}
+
+export function fontCssFamilyName(font) {
+  if (!font?.name) return '';
+  const safe = String(font.name).replace(/[^a-zA-Z0-9_-]/g, '');
+  return safe ? `QiduFont_${safe}` : 'Imported';
+}
+
+export function rebaseDocumentUri(uri = '', documentDirectory = '') {
+  const raw = String(uri || '').trim();
+  const base = String(documentDirectory || '').trim();
+  if (!raw || !base || /^(?:data:|https?:)/i.test(raw)) return raw;
+  const normalizedBase = base.endsWith('/') ? base : base + '/';
+  if (raw.startsWith(normalizedBase)) return raw;
+  const marker = '/Documents/';
+  const idx = raw.lastIndexOf(marker);
+  if (idx >= 0 && normalizedBase.includes(marker)) {
+    const rel = raw.slice(idx + marker.length).replace(/^\/+/, '');
+    if (rel && !rel.includes('..')) return normalizedBase + rel;
+  }
+  return raw;
+}
+
+export function relativeAssetPath(uri = '', baseDir = '') {
+  const raw = String(uri || '').trim();
+  const base = String(baseDir || '').trim();
+  if (!raw || !base || /^(?:data:|https?:)/i.test(raw)) return raw;
+  const normalizedBase = base.endsWith('/') ? base : base + '/';
+  if (raw.startsWith(normalizedBase)) {
+    const rel = raw.slice(normalizedBase.length).replace(/^\/+/, '');
+    if (rel && !rel.includes('..')) {
+      try { return './' + encodeURI(decodeURI(rel)); } catch { return './' + rel; }
+    }
+  }
+  return toSafeFileUri(raw);
+}

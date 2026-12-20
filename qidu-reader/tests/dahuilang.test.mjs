@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang,isOfficialDahuilangHttps,normalizeServerOrigin,parseDahuilangSearchQuery,formatDahuilangVip} from '../src/dahuilang.mjs';
+import {createDahuilangClient,createSmartDahuilangClient,dahuilangServers,dahuilangConfig,isDahuilang,isOfficialDahuilangHttps,normalizeServerOrigin,parseDahuilangSearchQuery,formatDahuilangVip,resetDahuilangRouteCache} from '../src/dahuilang.mjs';
+import {extractComicImages,stripLegadoImageOption} from '../src/paragraphs.mjs';
 const source={bookSourceName:'🍅大灰狼聚合5.9.30(vip完全版)',bookSourceUrl:'大灰狼融合VIP5.0',jsLib:"var host = ['https://one.example','http://unsafe.example','https://two.example'];globalThis.untrustedExecuted = true;"};
 test('段评正文使用会员会话，社区页面仅携带当前线路 Cookie',async()=>{
   const client=createDahuilangClient({sessionProvider:async()=>({token:'session',deviceId:'device',server:'https://one.example'}),fetcher:async(url,options)=>{
@@ -171,4 +172,45 @@ test('大灰狼漫画源完整链路：m:漫画搜索、发现页漫画榜单、
   const data=await client.chapterData(source,chaps[0]);
   assert.equal(data.isComic,true);
   assert.deepEqual(data.images,['https://img.example/1.jpg','https://img.example/2.jpg']);
+});
+
+test('漫画图片提取兼容 Legado 逗号选项参数、实体转义并过滤本章说 SVG',()=>{
+  const stripped=stripLegadoImageOption("https://cdn.example/p1.jpg?a=1&amp;b=2,{'style':'FULL','headers':{'Referer':'https://cdn.example/'}}");
+  assert.equal(stripped.url,'https://cdn.example/p1.jpg?a=1&b=2');
+  assert.equal(stripped.headers.Referer,'https://cdn.example/');
+  const html=`<p><img src="https://cdn.example/1.jpg,{'style':'FULL'}"/><img data-original="https://cdn.example/2.webp?x=1&amp;y=2"/><img src="https://v1.langge.uk/chapter_review_svg?book_id=1"/></p>`;
+  assert.deepEqual(extractComicImages(html,'https://v1.langge.uk'),[
+    'https://cdn.example/1.jpg',
+    'https://cdn.example/2.webp?x=1&y=2'
+  ]);
+});
+
+test('大灰狼直连优先不阻塞测速，仅在当前线路故障时自动测速切备用线路',async()=>{
+  resetDahuilangRouteCache();
+  let probes=0,hits=[];
+  const sessions={'https://one.example':{token:'t1',deviceId:'d1',server:'https://one.example'},'https://two.example':{token:'t2',deviceId:'d2',server:'https://two.example'}};
+  const raw=createDahuilangClient({
+    sessionProvider:async s=>sessions[s.dahuilang?.server||'https://one.example']||null,
+    fetcher:async url=>{
+      const u=new URL(url);
+      hits.push(u.origin);
+      if(u.origin==='https://one.example'&&hits.length>1)return new Response('Bad Gateway',{status:502});
+      return Response.json({code:0,content:'<p>秒开正文</p>'});
+    }
+  });
+  let switchedTo=null;
+  const smart=createSmartDahuilangClient(raw,{
+    getSession:async s=>sessions[s.dahuilang?.server]||null,
+    onRouteChange:(_id,patch)=>{switchedTo=patch.server;},
+    measureRoutes:async()=>{probes++;return [{server:'https://two.example',available:true,latency:120}];}
+  });
+  // First call: primary is healthy -> ZERO route probes!
+  const first=await smart.chapterData(source,{dahuilang:{item_id:'1',source:'番茄'}});
+  assert.equal(first.content,'秒开正文');
+  assert.equal(probes,0);
+  // Second call: primary returns 502 -> measures once and fails over to backup!
+  const second=await smart.chapterData(source,{dahuilang:{item_id:'2',source:'番茄'}});
+  assert.equal(second.content,'秒开正文');
+  assert.equal(probes,1);
+  assert.equal(switchedTo,'https://two.example');
 });

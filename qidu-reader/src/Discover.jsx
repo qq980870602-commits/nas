@@ -494,7 +494,7 @@ export default function Discover({
                       ))}
                     </View>
                     <View style={s.row}>
-                      {(contentTab === '漫画' ? ['番茄', '腾讯', '快看', '哔哩', '七猫', '书旗'] : ['番茄', '七猫', '书旗', 'QQ阅读', '起点', '得间']).map(value => (
+                      {(contentTab === '漫画' ? ['番茄', 'svip_漫画台吧', 'svip_笔趣漫画', 'svip_酸奶漫画', 'svip_全免漫画', 'svip_漫画小屋（优）'] : ['番茄', '七猫', '书旗', 'QQ阅读', '起点', '得间']).map(value => (
                         <Pressable key={value} onPress={() => { setPlatform(value); setDraft(value); }} style={[s.chip, platform === value && s.chipActive]}>
                           <Text style={[s.chipText, platform === value && {color: '#fff'}]}>{value}</Text>
                         </Pressable>

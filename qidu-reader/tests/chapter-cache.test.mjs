@@ -11,3 +11,18 @@ test('缓存失败中止队列并保留真实错误',async()=>{const f=fixture(a
 test('缓存保留段评版本，旧配置迁移为系统昼夜配色',async()=>{const f=fixture(async()=>payload());await f.client.ensure('b',1);assert.equal(f.book.chapters[1].communityVersion,2);const s=migrateReadingPolicy({followSystem:false,bindReaderTheme:true,prefetch:100,size:24});assert.equal(s.followSystem,true);assert.equal(s.bindReaderTheme,false);assert.equal(s.prefetch,100);assert.equal(s.size,24);assert.equal(readingColors(s,'light').background,'#DCE8DC');assert.equal(readingColors({...s,bindReaderTheme:true},'dark').background,'#1C1C1E');assert.equal(readingColors(s,'dark').image,null);assert.equal(cacheLimit(0),0);assert.equal(cacheLimit(1000),100);assert.equal(cacheLimit('bad'),5);});
 
 test('更换线路后补取段评，不复用旧线路地址或重复请求新线路',async()=>{let calls=0;const f=fixture(async()=>{calls++;return payload();});await f.client.ensure('b',1);f.server('https://next.example');await f.client.ensure('b',1);assert.equal(calls,2);assert.equal(f.book.chapters[1].cacheSourceOrigin,'https://next.example');await f.client.ensure('b',1);assert.equal(calls,2);});
+
+test('漫画章节旧缓存缺少图片数组时自动重新拉取，不被占位文字卡死',async()=>{
+  let book={id:'c',contentType:'comic',source:{bookSourceName:'大灰狼聚合',dahuilang:{server:'https://test.example'}},index:0,chapters:[{title:'第1话',url:'comic:1',isComic:true,content:'[漫画第 1 页]'}]};
+  let calls=0;
+  const cache=createChapterCache({
+    getBook:()=>book,
+    patchChapter:(_,idx,p)=>{book={...book,chapters:book.chapters.map((c,i)=>i===idx?{...c,...p}:c)};},
+    fetchChapter:async()=>{calls++;return {content:'[漫画第 1 页]',images:['https://img.example/1.jpg'],isComic:true};}
+  });
+  const res=await cache.ensure('c',0);
+  assert.equal(calls,1);
+  assert.deepEqual(res.images,['https://img.example/1.jpg']);
+  await cache.ensure('c',0);
+  assert.equal(calls,1);
+});
