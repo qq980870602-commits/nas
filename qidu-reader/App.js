@@ -215,7 +215,10 @@ function ReaderApp() {
     const activeSource = resolveBookSource(target);
     if (!silent) { setCatalogRefreshing(true); setCatalogNote('正在检查最新章节…'); }
     try {
-      const freshChapters = await catalog(activeSource, {...target, url: target.originUrl || target.url});
+      const fetchTarget = target.tocNextUrl
+        ? {...target, url: target.originUrl || target.url, tocUrl: target.tocNextUrl}
+        : {...target, url: target.originUrl || target.url};
+      const freshChapters = await catalog(activeSource, fetchTarget);
       const currentBook = dataRef.current.books.find(item => item.id === targetBookId) || target;
       const merged = mergeRefreshedChapters(currentBook.chapters, freshChapters, currentBook.index);
       const latestTitle = merged.chapters[merged.chapters.length - 1]?.title || currentBook.latestChapter;
@@ -225,6 +228,7 @@ function ReaderApp() {
         chapters: merged.chapters,
         index: merged.index,
         latestChapter: latestTitle,
+        tocNextUrl: freshChapters.nextTocUrl || '',
         newChaptersCount: merged.added > 0 ? (currentBook.newChaptersCount || 0) + merged.added : (currentBook.newChaptersCount || 0),
         catalogUpdatedAt: Date.now()
       };
@@ -353,10 +357,11 @@ function ReaderApp() {
     return()=>{active=false;if(prefetchTimer)clearTimeout(prefetchTimer);cacheRef.current.cancel();};
   },[ready,readingActive,bookId,book?.index,book?.chapters.length,book?.source?.bookSourceUrl,book?.originUrl,book?.source?.dahuilang?.server,book?.source?.dahuilang?.sessionVersion,settings.prefetch]);
   const run = async action => {
-    if (busy) return;
+    if (busy) return false;
     setBusy(true);
     try {
-      await action();
+      const res = await action();
+      return res === false ? false : true;
     } catch (e) {
       if (Platform.OS !== 'web' && isCloudflareChallengeError(e) && e.challengeUrl) {
         Alert.alert(
@@ -377,6 +382,7 @@ function ReaderApp() {
       } else {
         Alert.alert('未能完成', e.message || String(e));
       }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -891,6 +897,8 @@ function ReaderApp() {
       author: info.author || item.author || '',
       ...(info.contentType || item.contentType ? {contentType: info.contentType || item.contentType} : {}),
       ...(info.dahuilang || item.dahuilang ? {dahuilang: info.dahuilang || item.dahuilang} : {}),
+      ...(info.tocUrl || item.tocUrl ? {tocUrl: info.tocUrl || item.tocUrl} : {}),
+      ...(chapters.nextTocUrl || knownChapters?.nextTocUrl ? {tocNextUrl: chapters.nextTocUrl || knownChapters?.nextTocUrl} : {}),
       source: resolved,
       originUrl: item.url,
       latestChapter: chapters[chapters.length - 1]?.title || info.latestChapter || '',
@@ -957,9 +965,10 @@ function ReaderApp() {
           }
         ]
       );
-      return;
+      return false;
     }
     await commitAddOnline(item, resolved, readNow, startIndex, knownChapters);
+    return true;
   });
 
   const addBookByUrl = (rawUrl, selectedSource) => run(async () => {

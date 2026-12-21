@@ -454,8 +454,16 @@ export default function Discover({
                 book={detail}
                 source={source}
                 busy={appBusy}
-                onRead={(info, index, chapters) => { setDetail(null); setEntry(null); setFilters(false); onAdd(info, source, true, index, chapters); }}
-                onAdd={info => { setDetail(null); setEntry(null); setFilters(false); onAdd(info, source, false); }}
+                onRead={async (info, index, chapters) => {
+                  const ok = await onAdd(info, source, true, index, chapters);
+                  if (ok !== false) { setDetail(null); setEntry(null); setFilters(false); }
+                  return ok;
+                }}
+                onAdd={async info => {
+                  const ok = await onAdd(info, source, false);
+                  if (ok !== false) { setDetail(null); setEntry(null); setFilters(false); }
+                  return ok;
+                }}
               />
             ) : entry ? (
               <>

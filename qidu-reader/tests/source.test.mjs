@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {search,catalog,chapterText,isDynamicContentSource,hasDiscovery,parseExploreEntries,discoveryCategories,discover} from '../src/source.mjs';
+import {bookInfo,search,catalog,chapterText,isDynamicContentSource,hasDiscovery,parseExploreEntries,discoveryCategories,discover} from '../src/source.mjs';
 import {parseSearchRequest} from '../src/rules.mjs';
 import {configureDynamicHtmlRenderer,extractCssSelectorForWait} from '../src/web-extract.mjs';
 test('CSS 书源完整搜索、目录、正文流程',async()=>{
@@ -740,7 +740,7 @@ test('带 JS 正文规则的书海阁/网页书源：安全剥离脚本并从已
       }
     };
     const body = await chapterText(jsShuhaiSource, {title: '第1章', url: 'https://book.washai.net/book/1/1.html'});
-    assert.equal(seenWaitSelector, '.readChapterAppendBody > p, .readChapterAppendBody');
+    assert.equal(seenWaitSelector, '.readChapterAppendBody > p, .readChapterAppendBody, #showReading p');
     assert.match(body, /夜色深沉/);
     assert.match(body, /目光平静地望向堂中众人/);
 
@@ -804,6 +804,46 @@ test('已验证站点若 WebView 动态渲染超时，发现页与正文自动�
   } finally {
     configureDynamicHtmlRenderer(null);
     clearVerifiedWebViewOrigins();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('超长分页目录首屏限制页数秒开，且后续分页报错时保留已抓取章节并记录下一页地址', async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/book/1.html') {
+      res.end('<h1>长篇大作</h1><a id="allIndexLink" href="/toc/1.html">全部目录</a>');
+    } else if (req.url === '/toc/1.html') {
+      res.end('<link rel="next" href="/toc/2.html"/><ul id="list"><li><a href="/c/1">第1章</a></li><li><a href="/c/2">第2章</a></li></ul>');
+    } else if (req.url === '/toc/2.html') {
+      res.end('<link rel="next" href="/toc/3.html"/><ul id="list"><li><a href="/c/3">第3章</a></li></ul>');
+    } else if (req.url === '/toc/3.html') {
+      res.writeHead(429);
+      res.end('Too Many Requests');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const src = {
+      bookSourceName: '分页测试源',
+      bookSourceUrl: base,
+      ruleBookInfo: {name: 'h1@text', tocUrl: '@css:#allIndexLink@href'},
+      ruleToc: {
+        chapterList: '@css:#list li a',
+        chapterName: 'text',
+        chapterUrl: '@href',
+        nextTocUrl: '@css:link[rel=next]@href'
+      }
+    };
+    const info = await bookInfo(src, {title: '长篇大作', url: `${base}/book/1.html`});
+    assert.equal(info.tocUrl, `${base}/toc/1.html`);
+    const chaps = await catalog(src, info);
+    assert.deepEqual(chaps.map(c => c.title), ['第1章', '第2章', '第3章']);
+    assert.equal(chaps.nextTocUrl, `${base}/toc/3.html`);
+  } finally {
     await new Promise(resolve => server.close(resolve));
   }
 });

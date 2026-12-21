@@ -669,11 +669,11 @@ export async function bookInfo(source, book) {
   if (!url || !source.ruleBookInfo) return book;
   const rawCtx = await load(url, source), r = source.ruleBookInfo, details = {...book};
   const ctx = applyInitContext(rawCtx, r.init, source);
-  for (const [key, rule] of Object.entries({title: r.name, author: r.author, intro: r.intro, coverUrl: r.coverUrl, category: r.kind, wordCount: r.wordCount, latestChapter: r.lastChapter})) {
+  for (const [key, rule] of Object.entries({title: r.name, author: r.author, intro: r.intro, coverUrl: r.coverUrl, category: r.kind, wordCount: r.wordCount, latestChapter: r.lastChapter, tocUrl: r.tocUrl})) {
     if (rule) {
       const value = safeFirst(ctx, rule, source);
       if (value) {
-        if (key === 'coverUrl') {
+        if (key === 'coverUrl' || key === 'tocUrl') {
           try { details[key] = absolute(value, url); } catch {}
         } else if (key === 'intro' && /<(?:p|br|div)\b/i.test(value)) {
           details[key] = htmlToPlainParagraphs(value);
@@ -985,11 +985,11 @@ function extractFallbackContent(ctx, rawRule, source = null) {
   return '';
 }
 
-export async function catalog(source, book) {
+export async function catalog(source, book, {maxPages: maxPagesOverride} = {}) {
   if (isSudugu(source)) return suduguClient.catalog(source, book);
   if (isDahuilang(source)) return dahuilangClient.catalog(source, book);
-  let url = book.url;
-  if (source.ruleBookInfo?.tocUrl) {
+  let url = book.tocUrl || book.url;
+  if (!book.tocUrl && source.ruleBookInfo?.tocUrl) {
     const rawInfoCtx = await load(url, source);
     const infoCtx = applyInitContext(rawInfoCtx, source.ruleBookInfo.init, source);
     const tocLink = first(infoCtx, source.ruleBookInfo.tocUrl, source);
@@ -1002,23 +1002,42 @@ export async function catalog(source, book) {
   const seenChapters = new Set();
   const seenPages = new Set();
   let pageUrl = url;
-  const maxPages = 50;
+  // Cap initial paginated TOC crawl so huge books (e.g. 7,000+ chapters across 70 pages on book.washai.net)
+  // open in 1-2 seconds instead of hanging 60-250s and tripping HTTP 429 rate limits!
+  const verifiedOrigin = isOriginWebViewVerified(url);
+  const maxPages = Number.isInteger(maxPagesOverride) && maxPagesOverride > 0
+    ? maxPagesOverride
+    : (verifiedOrigin ? 2 : 5);
+  const startedAt = Date.now();
+  const timeBudgetMs = verifiedOrigin ? 7000 : 4500;
   let firstCtx = null;
   let firstPageUrl = url;
+  let pendingNextTocUrl = '';
 
   while (pageUrl) {
     if (seenPages.has(pageUrl)) break;
-    if (seenPages.size >= maxPages) break;
-    if (seenPages.size > 0) await new Promise(resolve => setTimeout(resolve, 220));
+    if (seenPages.size >= maxPages) {
+      pendingNextTocUrl = pageUrl;
+      break;
+    }
+    if (seenPages.size > 0 && chapters.length > 0 && Date.now() - startedAt > timeBudgetMs) {
+      pendingNextTocUrl = pageUrl;
+      break;
+    }
+    if (seenPages.size > 0) await new Promise(resolve => setTimeout(resolve, 180));
     seenPages.add(pageUrl);
 
     let ctx;
     try {
       ctx = await load(pageUrl, source);
     } catch (err) {
-      if (/429/.test(String(err?.message || ''))) {
-        await new Promise(resolve => setTimeout(resolve, 2200));
+      if (/429/.test(String(err?.message || '')) && chapters.length === 0) {
+        await new Promise(resolve => setTimeout(resolve, 1800));
         ctx = await load(pageUrl, source);
+      } else if (chapters.length > 0) {
+        // Already collected earlier catalog pages: keep them instead of discarding everything on page 2+ failure!
+        pendingNextTocUrl = pageUrl;
+        break;
       } else {
         throw err;
       }
@@ -1032,7 +1051,10 @@ export async function catalog(source, book) {
     if (!rawNext || rawNext === '#') break;
     let nextUrl;
     try { nextUrl = absolute(rawNext, effectiveUrl); } catch { break; }
-    if (!sameOrigin(nextUrl, effectiveUrl) && !sameOrigin(nextUrl, url)) throw new Error('目录分页链接超出当前站点范围');
+    if (!sameOrigin(nextUrl, effectiveUrl) && !sameOrigin(nextUrl, url)) {
+      if (chapters.length > 0) break;
+      throw new Error('目录分页链接超出当前站点范围');
+    }
     if (seenPages.has(nextUrl)) break;
     pageUrl = nextUrl;
   }
@@ -1085,6 +1107,9 @@ export async function catalog(source, book) {
   }
 
   if (!chapters.length) throw new Error('目录为空，请检查规则或登录限制');
+  if (pendingNextTocUrl) {
+    try { Object.defineProperty(chapters, 'nextTocUrl', {value: pendingNextTocUrl, enumerable: false}); } catch {}
+  }
   return chapters;
 }
 
@@ -1112,6 +1137,11 @@ function extractChapterPart(ctx, rawRule, source) {
         part = values(ctx, '@css:.readChapterAppendBody@html', false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
       } catch {}
     }
+    if (!part) {
+      try {
+        part = values(ctx, '@css:#showReading p@text', false, source).map(v => String(v || '').trim()).filter(Boolean).join('\n\n');
+      } catch {}
+    }
   }
   if (!part) {
     part = extractFallbackContent(ctx, rawRule, source);
@@ -1134,7 +1164,7 @@ export async function chapterText(source, chapter) {
   let origin = '';
   try { origin = new URL(pageUrl).origin; } catch {}
   const waitSelector = extractCssSelectorForWait(r.content)
-    || (isShuhaiGe(source) ? '.readChapterAppendBody > p, .readChapterAppendBody' : '');
+    || (isShuhaiGe(source) ? '.readChapterAppendBody > p, .readChapterAppendBody, #showReading p' : '');
   let lastRuleError = null;
 
   while (pageUrl) {

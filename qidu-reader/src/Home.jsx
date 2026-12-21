@@ -693,7 +693,7 @@ export default function Home(p) {
             <View style={{gap: 14}}>
               <View style={u.topRow}>
                 <Text style={u.pageTitle}>设置</Text>
-                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.16</Text>
+                <Text style={{color: '#345448', fontSize: 13, fontWeight: '600'}}>众阅 0.12.17</Text>
               </View>
 
               <View style={u.darkGroupCard}>
@@ -757,11 +757,11 @@ export default function Home(p) {
                   <DarkRow
                     icon="⬆"
                     title="检查更新与签名源"
-                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.16'}
+                    detail={p.availableUpdate?.hasUpdate ? `发现 v${p.availableUpdate.version}` : 'v0.12.17'}
                     onPress={p.onOpenUpdate}
                   />
                 )}
-                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.16" onPress={() => setSheet('关于众阅')} last />
+                <DarkRow icon="ⓘ" title="关于众阅" detail="0.12.17" onPress={() => setSheet('关于众阅')} last />
               </View>
             </View>
           )}
@@ -1097,8 +1097,16 @@ export default function Home(p) {
                   book={onlineDetails.book}
                   source={onlineDetails.source}
                   busy={busy}
-                  onRead={(info, index, chapters) => { close(); addOnline(info, onlineDetails.source, true, index, chapters); }}
-                  onAdd={info => { close(); addOnline(info, onlineDetails.source, false); }}
+                  onRead={async (info, index, chapters) => {
+                    const ok = await addOnline(info, onlineDetails.source, true, index, chapters);
+                    if (ok !== false) close();
+                    return ok;
+                  }}
+                  onAdd={async info => {
+                    const ok = await addOnline(info, onlineDetails.source, false);
+                    if (ok !== false) close();
+                    return ok;
+                  }}
                 />
               )}
               {sheet === '阅读设置' && appearance}
