@@ -580,23 +580,28 @@ function normalizeRenderedResult(rendered, fallbackUrl) {
   return null;
 }
 
-async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body, waitSelector = ''} = {}) {
+async function load(url, source, {method = 'GET', headers: extraHeaders = {}, body, waitSelector = '', skipWebView = false} = {}) {
   if (!/^https?:\/\//.test(url)) throw new Error('仅支持 HTTP/HTTPS 地址');
 
   // If the user has manually completed a web verification challenge for this site in the visible WebView,
   // reuse the native WebView session (which holds the HttpOnly clearance cookie and matching TLS/UA).
-  if (isOriginWebViewVerified(url) && hasDynamicHtmlRenderer()) {
-    const rendered = normalizeRenderedResult(
-      await renderDynamicHtml(url, {method, body, headers: extraHeaders, waitSelector, userAgent: ''}),
-      url
-    );
-    if (rendered) {
-      if (isCloudflareChallengeHtml(rendered.html)) {
-        throw createCloudflareChallengeError(rendered.finalUrl || url, 403);
+  if (!skipWebView && isOriginWebViewVerified(url) && hasDynamicHtmlRenderer()) {
+    try {
+      const rendered = normalizeRenderedResult(
+        await renderDynamicHtml(url, {method, body, headers: extraHeaders, waitSelector, userAgent: ''}),
+        url
+      );
+      if (rendered) {
+        if (isCloudflareChallengeHtml(rendered.html)) {
+          throw createCloudflareChallengeError(rendered.finalUrl || url, 403);
+        }
+        const parsed = context(rendered.html);
+        parsed.finalUrl = rendered.finalUrl || url;
+        return parsed;
       }
-      const parsed = context(rendered.html);
-      parsed.finalUrl = rendered.finalUrl || url;
-      return parsed;
+    } catch (err) {
+      // Only fall back to direct fetch on WebView render timeout; propagate Cloudflare / HTTP errors directly.
+      if (!/渲染超时/.test(String(err?.message || ''))) throw err;
     }
   }
 
@@ -1144,22 +1149,28 @@ export async function chapterText(source, chapter) {
     const preferDynamic = (forceWebView || verifiedSession || (origin && dynamicContentOrigins.has(origin))) && hasDynamicHtmlRenderer();
     const dynamicUa = verifiedSession ? '' : (defaultUserAgentFor(pageUrl, source) === DESKTOP_UA ? DESKTOP_UA : '');
 
+    let dynamicTimeoutErr = null;
     if (preferDynamic) {
-      const rendered = normalizeRenderedResult(await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa}), pageUrl);
-      if (rendered) {
-        if (isCloudflareChallengeHtml(rendered.html)) {
-          throw createCloudflareChallengeError(rendered.finalUrl || pageUrl, 403);
+      try {
+        const rendered = normalizeRenderedResult(await renderDynamicHtml(pageUrl, {waitSelector, userAgent: dynamicUa}), pageUrl);
+        if (rendered) {
+          if (isCloudflareChallengeHtml(rendered.html)) {
+            throw createCloudflareChallengeError(rendered.finalUrl || pageUrl, 403);
+          }
+          ctx = context(rendered.html);
+          ctx.finalUrl = rendered.finalUrl || pageUrl;
+          const extracted = extractChapterPart(ctx, r.content, source);
+          part = extracted.part;
+          if (extracted.ruleError) lastRuleError = extracted.ruleError;
         }
-        ctx = context(rendered.html);
-        ctx.finalUrl = rendered.finalUrl || pageUrl;
-        const extracted = extractChapterPart(ctx, r.content, source);
-        part = extracted.part;
-        if (extracted.ruleError) lastRuleError = extracted.ruleError;
+      } catch (err) {
+        if (!/渲染超时/.test(String(err?.message || ''))) throw err;
+        dynamicTimeoutErr = err;
       }
     }
 
-    if (!part && !verifiedSession) {
-      ctx = await load(pageUrl, source);
+    if (!part && (!verifiedSession || dynamicTimeoutErr)) {
+      ctx = await load(pageUrl, source, {skipWebView: !!dynamicTimeoutErr});
       const extracted = extractChapterPart(ctx, r.content, source);
       part = extracted.part;
       if (extracted.ruleError) lastRuleError = extracted.ruleError;

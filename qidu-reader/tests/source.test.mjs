@@ -758,3 +758,52 @@ test('带 JS 正文规则的书海阁/网页书源：安全剥离脚本并从已
     clearVerifiedWebViewOrigins();
   }
 });
+
+test('已验证站点若 WebView 动态渲染超时，发现页与正文自动降级直连且不重复触发第二次超时', async () => {
+  const {
+    clearVerifiedWebViewOrigins,
+    configureDynamicHtmlRenderer,
+    markOriginWebViewVerified
+  } = await import('../src/web-extract.mjs');
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/rank/1') {
+      res.end('<div class="item"><a href="/book/1">降级成功的书</a><span class="author">测试作者</span></div>');
+    } else if (req.url === '/chapter/1') {
+      res.end('<div id="content"><p>直连兜底成功读出的正文第一段。</p><p>第二段内容完整可读。</p></div>');
+    } else {
+      res.end('');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let webViewCalls = 0;
+  try {
+    markOriginWebViewVerified(base);
+    configureDynamicHtmlRenderer(async () => {
+      webViewCalls++;
+      throw new Error('页面动态渲染超时，请稍后重试');
+    });
+    const src = {
+      bookSourceName: '测试验证站',
+      bookSourceUrl: base,
+      exploreUrl: '热榜::/rank/1',
+      ruleExplore: {bookList: 'class.item', name: 'tag.a.0@text', author: 'class.author.0@text', bookUrl: 'tag.a.0@href'},
+      ruleContent: {content: 'id.content@p@text'}
+    };
+    const found = await discover(src, {title: '热榜', url: '/rank/1'}, 1);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].title, '降级成功的书');
+    assert.equal(webViewCalls, 1);
+
+    const body = await chapterText(src, {title: '第1章', url: `${base}/chapter/1`});
+    assert.match(body, /直连兜底成功读出的正文/);
+    // Must only try WebView once for chapterText, NOT twice via load()!
+    assert.equal(webViewCalls, 2);
+  } finally {
+    configureDynamicHtmlRenderer(null);
+    clearVerifiedWebViewOrigins();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

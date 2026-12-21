@@ -553,8 +553,8 @@ export function createSmartDahuilangClient(client, {getSession = source => sessi
           if (cachedRow) cachedRow.available = false;
         }
 
-        // Failover path: only measure routes when the primary server actually fails!
-        const rows = await measureRoutes(source, {force: true});
+        // Failover path: share any in-flight route measurement so concurrent discover sections don't stampede!
+        const rows = await measureRoutes(source, {force: !inflight.has(source.bookSourceUrl)});
         let candidates = rows.filter(r => r.available && !tried.has(r.server)).map(r => r.server);
         if (privateRequest && candidates.length) {
           const checked = await Promise.all(candidates.map(async server => {

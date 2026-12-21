@@ -12,7 +12,7 @@ import {readerDocument} from './reader-document.mjs';
 import {resolveBrightnessOverride,resolveBrightnessRestore} from './reading-policy.mjs';
 import {fontCssFamilyName,fontMimeFormat,rebaseDocumentUri,relativeAssetPath,toSafeFileUri} from './media-safety.mjs';
 export default forwardRef(function ReaderView({book,chapter,settings,onProgress,onChapter,onExit,onMenu,onParagraph,onBubble,controlsActive=true,volumeActive=true},ref){
- const view=useRef(null),callbacks=useRef({}),readyRef=useRef(false);callbacks.current={onProgress,onChapter,onExit,onMenu,onParagraph,onBubble};const [assets,setAssets]=useState(null),[frameState,setFrameState]=useState({uri:null,rev:0}),[error,setError]=useState('');
+ const view=useRef(null),callbacks=useRef({}),readyRef=useRef(false);callbacks.current={onProgress,onChapter,onExit,onMenu,onParagraph,onBubble};const [assets,setAssets]=useState(null),[frameState,setFrameState]=useState({mode:'pending',uri:null,rev:0}),[error,setError]=useState('');
  useEffect(()=>{
   let active=true;
   setError('');
@@ -55,12 +55,12 @@ export default forwardRef(function ReaderView({book,chapter,settings,onProgress,
  const settingsKey=JSON.stringify(settings);
  const document=useMemo(()=>assets?readerDocument({title:book.title,chapterTitle:chapter.title,content:chapter.content,settings:{...settings,ttsSources:undefined,ttsSourceId:undefined,savedThemes:undefined,fonts:undefined},progress:book.progress||0,bubbles:counts,bookIndex:book.index,chapterCount:book.chapters.length,...assets}):null,[assets,book.id,settingsKey]);
  useEffect(()=>{
-  if(Platform.OS==='web'||!document||!FS.documentDirectory){setFrameState({uri:null,rev:0});return;}
+  if(Platform.OS==='web'||!document||!FS.documentDirectory){setFrameState({mode:'html',uri:null,rev:0});return;}
   let alive=true;
   const target=FS.documentDirectory+'qidu-reader-frame.html';
   FS.writeAsStringAsync(target,document)
-   .then(()=>{if(alive)setFrameState(prev=>({uri:target,rev:prev.rev+1}));})
-   .catch(()=>{if(alive)setFrameState({uri:null,rev:0});});
+   .then(()=>{if(alive)setFrameState(prev=>({mode:'file',uri:target,rev:prev.rev+1}));})
+   .catch(()=>{if(alive)setFrameState(prev=>({mode:'html',uri:null,rev:prev.rev+1}));});
   return()=>{alive=false;};
  },[document]);
  const chapterKey=JSON.stringify([book.index,book.chapters.length,chapter.url,chapter.title,chapter.content]);
@@ -110,9 +110,9 @@ export default forwardRef(function ReaderView({book,chapter,settings,onProgress,
  useEffect(()=>{if(document)command({type:'bubbles',bubbles:countsRef.current});},[countsKey,document]);
  useEffect(()=>{if(Platform.OS==='web')return;let active=true;const update=level=>{if(!active)return;batteryRef.current=level>=0?level:null;command({type:'status',batteryLevel:batteryRef.current});};Battery.getBatteryLevelAsync().then(update).catch(()=>{});const listener=Battery.addBatteryLevelListener(event=>update(event.batteryLevel));return()=>{active=false;listener.remove();};},[]);
  useEffect(()=>{readyRef.current=false;if(!document)return;setError('');const timer=setTimeout(()=>{if(!readyRef.current)setError('阅读交互尚未就绪，请返回书架重新打开；可通过右上角菜单打开设置。');},10000);return()=>clearTimeout(timer);},[document]);
- if(!document||(Platform.OS!=='web'&&FS.documentDirectory&&!frameState.uri))return <View style={{flex:1,justifyContent:'center'}}><ActivityIndicator color='#4D806F'/></View>;
+ if(!document||(Platform.OS!=='web'&&FS.documentDirectory&&frameState.mode==='pending'))return <View style={{flex:1,justifyContent:'center'}}><ActivityIndicator color='#4D806F'/></View>;
  const localBaseUrl=Platform.OS==='web'?'about:blank':(FS.documentDirectory||'about:blank');
- const webSource=frameState.uri?{uri:frameState.uri}:{html:document,baseUrl:localBaseUrl};
- const webKey=`${book.id}:${assets?.fontFamily||'sys'}:${frameState.rev}`;
+ const webSource=frameState.mode==='file'&&frameState.uri?{uri:frameState.uri}:{html:document,baseUrl:localBaseUrl};
+ const webKey=`${book.id}:${assets?.fontFamily||'sys'}:${frameState.mode}:${frameState.rev}`;
  return <View style={{flex:1}}>{Platform.OS==='web'?React.createElement('iframe',{ref:view,srcDoc:document,title:'阅读正文',sandbox:'allow-scripts allow-same-origin',onLoad:()=>command(chapterRef.current),style:{border:0,width:'100%',height:'100%'}}):<WebView key={webKey} ref={view} source={webSource} originWhitelist={['about:*','file:*']} allowingReadAccessToURL={FS.documentDirectory||undefined} onShouldStartLoadWithRequest={r=>r.url==='about:blank'||r.url.startsWith('data:')||r.url.startsWith('file://')} onMessage={e=>receive(e.nativeEvent.data)} onLoadEnd={()=>{command(chapterRef.current);command({type:'bubbles',bubbles:countsRef.current});command({type:'status',batteryLevel:batteryRef.current});}} javaScriptEnabled allowFileAccess={true} allowFileAccessFromFileURLs={true} allowUniversalAccessFromFileURLs={true} scrollEnabled={true} bounces={false} style={{flex:1,backgroundColor:settings.background}} onError={e=>setError(e.nativeEvent.description)}/ >}{!!error&&<View pointerEvents='none' style={{position:'absolute',left:12,right:12,bottom:32,padding:12,borderRadius:12,backgroundColor:'#FFF4E8'}}><Text selectable style={{fontSize:13,color:'#6C3026'}}>{error}</Text></View>}</View>;
 });
