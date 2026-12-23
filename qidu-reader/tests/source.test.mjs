@@ -847,3 +847,37 @@ test('超长分页目录首屏限制页数秒开，且后续分页报错时保�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('已验证站点根域持久化恢复，且书海阁 VIP 未登录章返回明确引导而非模糊空正文', async () => {
+  const {
+    clearVerifiedWebViewOrigins,
+    configureDynamicHtmlRenderer,
+    getVerifiedWebViewOrigins,
+    hydrateVerifiedWebViewOrigins,
+    isOriginWebViewVerified
+  } = await import('../src/web-extract.mjs');
+
+  try {
+    clearVerifiedWebViewOrigins();
+    hydrateVerifiedWebViewOrigins(['washai.net', 'biqugexs9.com']);
+    assert.equal(isOriginWebViewVerified('https://book.washai.net/book/1/2.html'), true);
+    assert.ok(getVerifiedWebViewOrigins().includes('washai.net'));
+
+    configureDynamicHtmlRenderer(async url => ({
+      finalUrl: url,
+      html: '<div id="showReading"></div><div id="vipPanel" class="txtwrap"><h3>此章为VIP章节，需要订阅后才能继续阅读</h3></div>'
+    }));
+    const src = {
+      bookSourceName: '书海阁',
+      bookSourceUrl: 'https://book.washai.net',
+      ruleContent: {content: '@css:.readChapterAppendBody > p@text'}
+    };
+    await assert.rejects(
+      () => chapterText(src, {title: '第299章', url: 'https://book.washai.net/book/1/299.html'}),
+      /需登录\/VIP章节/
+    );
+  } finally {
+    configureDynamicHtmlRenderer(null);
+    clearVerifiedWebViewOrigins();
+  }
+});

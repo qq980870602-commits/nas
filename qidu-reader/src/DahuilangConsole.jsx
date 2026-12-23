@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Keyboard,
   Linking,
   Modal,
   Platform,
@@ -35,6 +36,7 @@ import {previewImportSources} from './rules.mjs';
 import {
   DAHUILANG_SESSION_KEY,
   DAHUILANG_SESSIONS_KEY,
+  clearDahuilangSessionMemoryCache,
   readAllDahuilangSessions,
   readDahuilangSession
 } from './DahuilangAccount.jsx';
@@ -114,6 +116,7 @@ export default function DahuilangConsole({
 
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
+  const [loginNotice, setLoginNotice] = useState(null);
   const toastTimer = useRef(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -179,22 +182,27 @@ export default function DahuilangConsole({
   };
 
   const doLogin = async () => {
+    Keyboard.dismiss();
     const applied = applyFormInputs(true);
     if (!applied) return;
     if (!email.trim() || !password) {
-      showToast('🚫 请先填写邮箱和密码');
+      const msg = '请先填写邮箱和密码';
+      setLoginNotice({type: 'err', text: msg});
+      showToast('🚫 ' + msg);
+      Alert.alert('无法登录', msg);
       return;
     }
     const targetServer = applied.server || cfg.server;
     const runLogin = async () => {
       setBusy(true);
+      setLoginNotice({type: 'info', text: `正在登录 ${dahuilangLineLabel(targetServer)}…`});
       showToast('💞 正在登录中...');
       try {
         const targetSource = {...source, dahuilang: applied};
         const session = await dahuilangClient.login(targetSource, email.trim(), password, await getDeviceId());
         await storeSet(EMAIL_KEY, email.trim());
         await storeSet(DAHUILANG_SESSION_KEY, JSON.stringify(session));
-        const all = await readAllDahuilangSessions();
+        const all = await readAllDahuilangSessions({force: true});
         all[session.server] = session;
         let synced = 1;
         if (isOfficialDahuilangHttps(session.server)) {
@@ -206,11 +214,18 @@ export default function DahuilangConsole({
           }
         }
         await storeSet(DAHUILANG_SESSIONS_KEY, JSON.stringify(all));
+        clearDahuilangSessionMemoryCache();
         onConfig({...applied, sessionVersion: Date.now()});
         setPassword('');
-        showToast(synced > 1 ? `✅ 登录成功（已同步 ${synced} 条官方 HTTPS 线路）` : '✅ 登录成功');
+        const okMsg = synced > 1 ? `登录成功，已自动同步 ${synced} 条官方 HTTPS 线路` : '登录成功，会话已保存';
+        setLoginNotice({type: 'ok', text: '✅ ' + okMsg});
+        showToast('✅ ' + okMsg);
+        Alert.alert('登录成功', okMsg);
       } catch (e) {
-        showToast('❌ ' + (e.message || '登录失败'));
+        const errMsg = e?.message || '登录失败，请检查账号密码或切换线路重试';
+        setLoginNotice({type: 'err', text: '❌ ' + errMsg});
+        showToast('❌ ' + errMsg);
+        Alert.alert('登录失败', errMsg);
       } finally {
         setBusy(false);
       }
@@ -227,14 +242,19 @@ export default function DahuilangConsole({
   };
 
   const doLogout = async () => {
+    Keyboard.dismiss();
     setBusy(true);
     try {
       await storeDelete(DAHUILANG_SESSION_KEY);
       await storeDelete(DAHUILANG_SESSIONS_KEY);
+      clearDahuilangSessionMemoryCache();
       onConfig({...raw, sessionVersion: Date.now()});
+      setLoginNotice({type: 'info', text: '已退出当前账号登录'});
       showToast('退出登录成功');
     } catch (e) {
-      showToast('退出失败：' + (e.message || String(e)));
+      const errMsg = e?.message || String(e);
+      setLoginNotice({type: 'err', text: '退出失败：' + errMsg});
+      showToast('退出失败：' + errMsg);
     } finally {
       setBusy(false);
     }
@@ -492,9 +512,18 @@ export default function DahuilangConsole({
             />
 
             <View style={s.btnRow}>
-              <PillButton emoji="💙" label="登录书源" onPress={doLogin} disabled={busy} />
+              <PillButton emoji="💙" label={busy ? '登录中…' : '登录书源'} onPress={doLogin} disabled={busy} />
               <PillButton emoji="🔐" label="注册书源" onPress={() => openWebPage(cfg.server + '/register', '大灰狼小说注册')} />
             </View>
+
+            {!!loginNotice?.text && (
+              <View style={[
+                s.noticeBanner,
+                loginNotice.type === 'ok' ? s.noticeOk : loginNotice.type === 'err' ? s.noticeErr : s.noticeInfo
+              ]}>
+                <Text style={s.noticeText}>{loginNotice.text}</Text>
+              </View>
+            )}
 
             <View style={s.btnRow}>
               <PillButton emoji="🔚" label="退出登录" onPress={doLogout} disabled={busy} />
@@ -737,9 +766,14 @@ const s = StyleSheet.create({
   pillAccent: {backgroundColor: '#1A2422F2', borderColor: '#38BDF855'},
   pillEmoji: {fontSize: 16},
   pillLabel: {color: '#60A5FA', fontSize: 14, fontWeight: '600'},
-  toastWrap: {position: 'absolute', bottom: 34, left: 20, right: 20, alignItems: 'center'},
-  toastPill: {backgroundColor: '#161918F2', paddingHorizontal: 18, paddingVertical: 11, borderRadius: 22, borderWidth: 1, borderColor: '#FFFFFF24', maxWidth: '92%'},
+  toastWrap: {position: 'absolute', top: 66, left: 16, right: 16, alignItems: 'center', zIndex: 60},
+  toastPill: {backgroundColor: '#161918F5', paddingHorizontal: 18, paddingVertical: 11, borderRadius: 22, borderWidth: 1, borderColor: '#34D39955', maxWidth: '94%'},
   toastText: {color: '#FFFFFF', fontSize: 14, textAlign: 'center'},
+  noticeBanner: {paddingHorizontal: 14, paddingVertical: 11, borderRadius: 14, borderWidth: 1},
+  noticeOk: {backgroundColor: '#123326', borderColor: '#34D399'},
+  noticeErr: {backgroundColor: '#3B1818', borderColor: '#F87171'},
+  noticeInfo: {backgroundColor: '#1F2937', borderColor: '#60A5FA'},
+  noticeText: {color: '#F3F4F6', fontSize: 13, lineHeight: 19, fontWeight: '600'},
   dialogBackdrop: {flex: 1, backgroundColor: '#00000088', justifyContent: 'center', padding: 20},
   dialogCard: {backgroundColor: '#1B201EF5', borderRadius: 20, padding: 18, borderWidth: 1, borderColor: '#323B37', gap: 12},
   dialogTitle: {color: '#FFFFFF', fontSize: 17, fontWeight: '700', textAlign: 'center'},

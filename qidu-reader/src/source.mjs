@@ -1166,6 +1166,7 @@ export async function chapterText(source, chapter) {
   const waitSelector = extractCssSelectorForWait(r.content)
     || (isShuhaiGe(source) ? '.readChapterAppendBody > p, .readChapterAppendBody, #showReading p' : '');
   let lastRuleError = null;
+  let lastCtx = null;
 
   while (pageUrl) {
     if (seenPages.has(pageUrl)) throw new Error('正文分页出现循环链接');
@@ -1221,10 +1222,13 @@ export async function chapterText(source, chapter) {
           ctx = dynamicCtx;
           part = extracted.part;
           if (origin) dynamicContentOrigins.add(origin);
+        } else {
+          ctx = dynamicCtx;
         }
       }
     }
 
+    if (ctx) lastCtx = ctx;
     if (part) chunks.push(part);
 
     if (!r.nextContentUrl) break;
@@ -1247,8 +1251,15 @@ export async function chapterText(source, chapter) {
     content = applyContentReplaceRegex(content, r.replaceRegex, chapter.title).trim();
   }
   if (!content) {
+    if (isShuhaiGe(source) && lastCtx && 'html' in lastCtx) {
+      const vipNode = selectAll('#vipPanel', lastCtx.html)[0];
+      const vipCls = String(vipNode?.attribs?.class || '');
+      if (vipNode && !/\bis-initially-hidden\b/.test(vipCls)) {
+        throw new Error('本章为书海阁需登录/VIP章节，请点「打开网页验证」登录书海阁账号或「一键换源」');
+      }
+    }
     if (lastRuleError) throw lastRuleError;
-    throw new Error('正文为空，请检查书源规则');
+    throw new Error('正文为空，请检查登录状态、直连网络或书源规则');
   }
   return content;
 }

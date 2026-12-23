@@ -6,7 +6,7 @@ import {applySourceSwitch} from './src/source-switch.mjs';
 import {cleanAndRankSearchResults, normalizeSearchText} from './src/search-filter.mjs';
 import WebPageExtractor from './src/WebPageExtractor.jsx';
 import SourceVerifyModal from './src/SourceVerifyModal.jsx';
-import {isCloudflareChallengeError, siteRootForUrl} from './src/web-extract.mjs';
+import {getVerifiedWebViewOrigins, hydrateVerifiedWebViewOrigins, isCloudflareChallengeError, siteRootForUrl} from './src/web-extract.mjs';
 import {mergeRefreshedChapters} from './src/chapter-refresh.mjs';
 import SafeAreaView from './src/SafeScreen.jsx';
 import {createChapterCache} from './src/chapter-cache.mjs';
@@ -209,7 +209,7 @@ function ReaderApp() {
     Alert.alert('换源成功', `已切换至「${resolvedSource.bookSourceName}」（共 ${switchedBook.chapters.length} 章）。\n${matchDesc}`);
   };
 
-  const refreshBookCatalog = async (targetBookId, {silent = false} = {}) => {
+  const refreshBookCatalog = async (targetBookId, {silent = false, maxPages} = {}) => {
     const target = dataRef.current.books.find(item => item.id === targetBookId);
     if (!target?.source) return {added: 0, book: target};
     const activeSource = resolveBookSource(target);
@@ -218,7 +218,7 @@ function ReaderApp() {
       const fetchTarget = target.tocNextUrl
         ? {...target, url: target.originUrl || target.url, tocUrl: target.tocNextUrl}
         : {...target, url: target.originUrl || target.url};
-      const freshChapters = await catalog(activeSource, fetchTarget);
+      const freshChapters = await catalog(activeSource, fetchTarget, maxPages ? {maxPages} : {});
       const currentBook = dataRef.current.books.find(item => item.id === targetBookId) || target;
       const merged = mergeRefreshedChapters(currentBook.chapters, freshChapters, currentBook.index);
       const latestTitle = merged.chapters[merged.chapters.length - 1]?.title || currentBook.latestChapter;
@@ -258,25 +258,37 @@ function ReaderApp() {
     }
     setShelfRefreshing(true);
     setShelfNote(`正在刷新 ${onlineBooks.length} 本连载书籍…`);
-    let updatedBooks = 0, totalAdded = 0, failed = 0;
+    let updatedBooks = 0, totalAdded = 0, failed = 0, cfFailed = 0, rateFailed = 0;
     try {
-      // Refresh serially per book to avoid triggering HTTP 429 on paginated sites like book.washai.net
-      for (const item of onlineBooks) {
+      // Refresh serially with gentle pacing so paginated/Cloudflare sites like book.washai.net don't return 429/400.
+      for (let idx = 0; idx < onlineBooks.length; idx++) {
+        const item = onlineBooks[idx];
+        const isDhl = isDahuilang(resolveBookSource(item) || item.source);
         try {
-          const res = await refreshBookCatalog(item.id, {silent: true});
+          const res = await refreshBookCatalog(item.id, {silent: true, maxPages: isDhl ? undefined : 2});
           if (res.added > 0) { updatedBooks++; totalAdded += res.added; }
-        } catch {
+        } catch (err) {
           failed++;
+          const m = String(err?.message || err || '');
+          if (isCloudflareChallengeError(err) || /403|503|验证/.test(m)) cfFailed++;
+          else if (/429|频繁/.test(m)) rateFailed++;
         }
-        await new Promise(resolve => setTimeout(resolve, 300));
+        if (idx < onlineBooks.length - 1) {
+          await new Promise(resolve => setTimeout(resolve, isDhl ? 250 : 950));
+        }
       }
+      const failDetail = cfFailed
+        ? `${cfFailed} 本需网页验证或检查代理直连`
+        : rateFailed
+          ? `${rateFailed} 本请求过频，稍后再试`
+          : `${failed} 本暂时无法连接（请检查代理直连或网页验证）`;
       const msg = totalAdded > 0
-        ? `✓ 刷新完成：${updatedBooks} 本书共更新 ${totalAdded} 章${failed ? `（${failed} 本跳过）` : ''}`
+        ? `✓ 刷新完成：${updatedBooks} 本书共更新 ${totalAdded} 章${failed ? `（${failDetail}）` : ''}`
         : failed
-          ? `刷新完成：暂无新章（${failed} 本暂时无法连接）`
+          ? `刷新完成：暂无新章（${failDetail}）`
           : `✓ 已是最新（已检查 ${onlineBooks.length} 本书）`;
       setShelfNote(msg);
-      setTimeout(() => setShelfNote(''), 3500);
+      setTimeout(() => setShelfNote(''), 4500);
     } finally {
       setShelfRefreshing(false);
     }
@@ -401,6 +413,7 @@ function ReaderApp() {
         if (rawText) {
           const parsed = JSON.parse(rawText);
           if (!Array.isArray(parsed.books) || !Array.isArray(parsed.sources)) throw new Error('数据格式错误');
+          hydrateVerifiedWebViewOrigins(parsed.settings?.verifiedOrigins || []);
           setData({
             ...initial,
             ...parsed,
@@ -1097,11 +1110,13 @@ function ReaderApp() {
       title={verifyTarget?.title || '网页手动验证'}
       onClose={() => setVerifyTarget(null)}
       onVerified={() => {
+        updateSettings({verifiedOrigins: getVerifiedWebViewOrigins()});
         const retryFn = verifyTarget?.retry;
         setVerifyTarget(null);
         if (typeof retryFn === 'function') setTimeout(() => retryFn(), 260);
       }}
       onAddCurrentUrl={currentUrl => {
+        updateSettings({verifiedOrigins: getVerifiedWebViewOrigins()});
         const targetSrc = verifyTarget?.source || null;
         setVerifyTarget(null);
         setTimeout(() => addBookByUrl(currentUrl, targetSrc), 260);

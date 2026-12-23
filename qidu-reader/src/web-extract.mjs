@@ -78,6 +78,18 @@ export function clearVerifiedWebViewOrigins() {
   verifiedSiteRoots.clear();
 }
 
+export function getVerifiedWebViewOrigins() {
+  return [...verifiedSiteRoots];
+}
+
+export function hydrateVerifiedWebViewOrigins(roots = []) {
+  if (!Array.isArray(roots)) return;
+  for (const item of roots) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (clean) verifiedSiteRoots.add(clean);
+  }
+}
+
 function xpathToWaitCss(raw) {
   let expr = String(raw || '').trim().replace(/^@XPath:/i, '').trim();
   // Strip trailing Legado attribute/text extractor such as @text, @html, @href outside brackets
