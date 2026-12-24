@@ -22,7 +22,7 @@ import * as Speech from 'expo-speech';
 import * as Sharing from 'expo-sharing';
 import {prepareContent,readerParagraphs,validateReplacementRule} from './src/text-processing.mjs';
 import {backupSnapshot} from './src/webdav.mjs';
-import {loadBundledTheme,mergeBundledTheme,brandLogos} from './src/bundled-theme.js';
+import {ensureBundledFontFile,loadBundledTheme,mergeBundledTheme,brandLogos} from './src/bundled-theme.js';
 import CloudSync from './src/CloudSync.jsx';
 import ParagraphNotes from './src/ParagraphNotes.jsx';
 import {isDahuilang} from './src/dahuilang.mjs';
@@ -114,7 +114,13 @@ function ReaderApp() {
     }, 3000);
     return () => clearTimeout(timer);
   }, [ready]);
-  useEffect(()=>{Speech.getAvailableVoicesAsync().then(items=>setVoices(items.filter(x=>/^zh|^cmn|^yue/i.test(x.language)))).catch(()=>{});},[]);
+  useEffect(()=>{
+    if(!ready)return;
+    const timer=setTimeout(()=>{
+      Speech.getAvailableVoicesAsync().then(items=>setVoices(items.filter(x=>/^zh|^cmn|^yue/i.test(x.language)))).catch(()=>{});
+    },800);
+    return()=>clearTimeout(timer);
+  },[ready]);
   const [detailTarget, setDetailTarget] = useState(null);
   const [switchTarget, setSwitchTarget] = useState(null);
   const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
@@ -401,8 +407,11 @@ function ReaderApp() {
   };
   useEffect(() => {
     (async () => {
+      let bundled = null;
       try {
-        const bundled=await loadBundledTheme();
+        bundled = await loadBundledTheme();
+      } catch {}
+      try {
         let rawText = null;
         if (Platform.OS === 'web') {
           try { rawText = globalThis.localStorage?.getItem(WEB_LIBRARY_KEY) ?? null; } catch {}
@@ -457,14 +466,23 @@ function ReaderApp() {
   }, [ready]);
   useEffect(() => {
     const f = settings.font;
-    if (!f?.name || !f?.uri) {
+    if (!f?.name || (!f?.uri && !f?.bundled)) {
       setFontReady(null);
       return;
     }
     let valid = true;
     (async () => {
       try {
-        const resolvedUri = Platform.OS === 'web' ? f.uri : rebaseDocumentUri(f.uri, FS.documentDirectory || '');
+        let rawUri = f.uri;
+        if (!rawUri && f.bundled) {
+          rawUri = await ensureBundledFontFile();
+          if (!valid || !rawUri) { if (valid) setFontReady(null); return; }
+          updateSettings({
+            font: {...f, uri: rawUri},
+            fonts: (dataRef.current.settings.fonts || []).map(x => x.bundled ? {...x, uri: rawUri} : x)
+          });
+        }
+        const resolvedUri = Platform.OS === 'web' ? rawUri : rebaseDocumentUri(rawUri, FS.documentDirectory || '');
         if (Platform.OS !== 'web') {
           const info = await FS.getInfoAsync(resolvedUri);
           if (!info?.exists || (info.size !== undefined && info.size <= 0)) {
@@ -488,7 +506,7 @@ function ReaderApp() {
     return () => {
       valid = false;
     };
-  }, [settings.font?.name, settings.font?.uri]);
+  }, [settings.font?.name, settings.font?.uri, settings.font?.bundled]);
   useEffect(() => {
     restore.current = true;lastParagraph.current=0;
   }, [bookId, book?.index]);
@@ -1007,7 +1025,7 @@ function ReaderApp() {
   const importTtsFile=()=>run(async()=>{const result=await Picker.getDocumentAsync({type:'*/*',copyToCacheDirectory:true});if(result.canceled)return;if(result.assets[0].size>256*1024)throw Error('朗读源配置超过 256KB');const imported=parseTtsSources(await readPickedText(result.assets[0]));const merged=[...(dataRef.current.settings.ttsSources||[]).filter(x=>!imported.some(y=>y.id===x.id)),...imported];updateSettings({ttsSources:merged,...(imported[0]?{ttsSourceId:imported[0].id}:{})});Alert.alert('语音包已导入',`已导入 ${imported.length} 个语音包`);});
   const exportTheme=()=>run(async()=>{
     if(!(await Sharing.isAvailableAsync()))throw Error('此设备不支持分享');const bundle={...themeFile(settings),version:2,assets:[]};let total=0;
-    for(const key of ['appImage','image','startupImage','cardImageLight','cardImageDark','font']){const value=settings[key],uri=key==='font'?value?.uri:value;if(!uri)continue;if(key==='font'&&value.bundled){bundle.bundledFont='ZhongXingBi-Regular';continue;}const info=await FS.getInfoAsync(uri);if(!info.exists)continue;if(info.size>8*1024*1024)throw Error('单个主题素材超过 8MB，请先更换较小文件');total+=info.size;if(total>24*1024*1024)throw Error('主题素材总量超过 24MB');bundle.assets.push({key,ext:uri.split('.').pop().toLowerCase(),label:key==='font'?value.label:undefined,data:await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64})});}
+    for(const key of ['appImage','image','startupImage','cardImageLight','cardImageDark','font']){const value=settings[key],uri=key==='font'?value?.uri:value;if(!uri)continue;if(key==='font'&&value.bundled){bundle.bundledFont='ZhongXingBi-Regular';continue;}if(!/^(?:file|content):\/\//i.test(uri))continue;const info=await FS.getInfoAsync(uri);if(!info.exists)continue;if(info.size>8*1024*1024)throw Error('单个主题素材超过 8MB，请先更换较小文件');total+=info.size;if(total>24*1024*1024)throw Error('主题素材总量超过 24MB');bundle.assets.push({key,ext:uri.split('.').pop().toLowerCase(),label:key==='font'?value.label:undefined,data:await FS.readAsStringAsync(uri,{encoding:FS.EncodingType.Base64})});}
     const uri=FS.cacheDirectory+'qidu-theme-'+Date.now()+'.json';await FS.writeAsStringAsync(uri,JSON.stringify(bundle));await Sharing.shareAsync(uri,{mimeType:'application/json',UTI:'public.json'});
   });
   const importTheme = () => run(async () => {

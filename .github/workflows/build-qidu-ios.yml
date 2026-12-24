@@ -8,8 +8,8 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 60
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: qidu-reader
@@ -150,4 +150,42 @@ jobs:
               --title "众阅 v${VER}" \
               --notes-file qidu-reader/RELEASE_NOTES.md \
               --latest
+          fi
+
+  release-android-fallback:
+    needs: [build, android]
+    if: ${{ always() && needs.android.result == 'success' && needs.build.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read version metadata
+        id: meta
+        working-directory: qidu-reader
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Zhongyue-v${{ steps.meta.outputs.version }}-Android-APK
+          path: release-stage/apk
+      - name: Publish Android prerelease APK (does not alter latest iOS source)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="qidu-v${VER}-android"
+          mkdir -p release-dist
+          APK_SRC=$(find release-stage/apk -name "*.apk" | head -n 1)
+          cp "$APK_SRC" "release-dist/Zhongyue-v${VER}-android.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --clobber
+            gh release edit "$TAG" --title "众阅 v${VER} (Android 抢先包)" --notes-file qidu-reader/RELEASE_NOTES.md --prerelease
+          else
+            gh release create "$TAG" release-dist/* \
+              --target "${{ github.sha }}" \
+              --title "众阅 v${VER} (Android 抢先包)" \
+              --notes-file qidu-reader/RELEASE_NOTES.md \
+              --prerelease
           fi

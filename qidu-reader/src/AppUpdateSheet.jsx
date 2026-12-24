@@ -122,7 +122,7 @@ export default function AppUpdateSheet({
       const contentUri = await FS.getContentUriAsync(result.uri);
       await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
         data: contentUri,
-        flags: 1, // FLAG_GRANT_READ_URI_PERMISSION
+        flags: 1 | 0x10000000, // FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK
         type: 'application/vnd.android.package-archive'
       });
       setDownloadNote('已唤起系统安装器；若首次安装提示权限，请允许“安装未知应用”后重试。');
