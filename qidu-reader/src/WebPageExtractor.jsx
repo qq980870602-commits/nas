@@ -1,7 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Platform, View} from 'react-native';
 import {WebView} from 'react-native-webview';
-import {configureDynamicHtmlRenderer, createCloudflareChallengeError, isCloudflareChallengeHtml} from './web-extract.mjs';
+import {configureDynamicHtmlRenderer, createCloudflareChallengeError, isAllowedSiteNavigationUrl, isCloudflareChallengeHtml} from './web-extract.mjs';
 
 function buildExtractorScript({isPost, selectorJson, targetUrlJson, postBodyJson, postContentTypeJson}) {
   if (isPost) {
@@ -89,9 +89,20 @@ function buildExtractorScript({isPost, selectorJson, targetUrlJson, postBodyJson
       window.__zyDone = true;
       try { window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload)); } catch(e){}
     }
+    function isVisibleEl(el){
+      if (!el) return false;
+      try {
+        var st = window.getComputedStyle(el);
+        return st && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+      } catch(e){ return false; }
+    }
     function isChallenge(html, title){
       var s = String(html || '') + ' ' + String(title || '');
-      return /challenges\\.cloudflare\\.com|cf_chl_opt|cf-challenge|cf-turnstile|Checking your browser before accessing|Just a moment|Attention Required!?\\s*\\|\\s*Cloudflare/i.test(s);
+      if (/challenges\\.cloudflare\\.com|cf_chl_opt|cf-challenge|cf-turnstile|Checking your browser before accessing|Just a moment|Attention Required!?\\s*\\|\\s*Cloudflare/i.test(s)) return true;
+      var guard = document.querySelector('.front-guard-overlay, .front-guard-panel, #frontGuardTitle, [data-front-guard-canvas]');
+      if (isVisibleEl(guard)) return true;
+      if (/浏览器验证未完成|请完成安全验证后重试/.test(document.body ? (document.body.innerText || '') : '')) return true;
+      return false;
     }
     function snapshot(force){
       if (window.__zyDone) return;
@@ -115,6 +126,11 @@ function buildExtractorScript({isPost, selectorJson, targetUrlJson, postBodyJson
             textLen += (nodes[i].innerText || nodes[i].textContent || '').trim().length;
           }
           if (nodes.length > 0 && textLen > 20) ready = true;
+          // If the chapter shows a visible VIP paywall panel, return promptly instead of timing out.
+          var vipEl = document.getElementById('vipPanel');
+          if (!ready && vipEl && !vipEl.classList.contains('is-initially-hidden') && isVisibleEl(vipEl)) {
+            ready = true;
+          }
         }
         var state = document.readyState;
         var bodyTextLen = document.body ? (document.body.innerText || document.body.textContent || '').trim().length : 0;
@@ -274,8 +290,11 @@ export default function WebPageExtractor() {
         key={job.id}
         source={{uri: loadUri}}
         originWhitelist={['*']}
+        onShouldStartLoadWithRequest={req => isAllowedSiteNavigationUrl(req?.url, job.url, {isTopFrame: req?.isTopFrame !== false})}
         userAgent={job.userAgent || undefined}
         javaScriptEnabled
+        javaScriptCanOpenWindowsAutomatically={false}
+        setSupportMultipleWindows={false}
         domStorageEnabled
         cacheEnabled
         useSharedProcessPool

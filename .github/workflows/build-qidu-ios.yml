@@ -1,13 +1,14 @@
 name: Build Zhongyue iOS and Android
 on:
   push:
-    branches: ['codex/qidu-ios*']
+    branches: ['codex/qidu-ios*', 'codex/qidu-android-test*']
     paths: ['qidu-reader/**', '.github/workflows/build-qidu-ios.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
+    if: ${{ !startsWith(github.ref_name, 'codex/qidu-android-test') }}
     runs-on: macos-26-intel
     timeout-minutes: 90
     defaults:
@@ -78,6 +79,7 @@ jobs:
 
   release:
     needs: [build, android]
+    if: ${{ !startsWith(github.ref_name, 'codex/qidu-android-test') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -154,7 +156,7 @@ jobs:
 
   release-android-fallback:
     needs: [build, android]
-    if: ${{ always() && needs.android.result == 'success' && needs.build.result != 'success' }}
+    if: ${{ always() && !startsWith(github.ref_name, 'codex/qidu-android-test') && needs.android.result == 'success' && needs.build.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

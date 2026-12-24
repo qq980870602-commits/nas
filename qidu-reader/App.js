@@ -435,7 +435,7 @@ function ReaderApp() {
       .catch(error=>{
         if(active){
           setChapterLoadError(error.message||String(error));
-          if (isCloudflareChallengeError(error) && error.challengeUrl) setChapterChallengeUrl(error.challengeUrl);
+          if (error?.challengeUrl) setChapterChallengeUrl(error.challengeUrl);
         }
       });
     return()=>{active=false;if(prefetchTimer)clearTimeout(prefetchTimer);cacheRef.current.cancel();};
@@ -915,7 +915,7 @@ function ReaderApp() {
       return await cacheRef.current.ensure(b.id,index,{force:true});
     } catch (e) {
       setChapterLoadError(e.message || String(e));
-      if (isCloudflareChallengeError(e) && e.challengeUrl) setChapterChallengeUrl(e.challengeUrl);
+      if (e?.challengeUrl) setChapterChallengeUrl(e.challengeUrl);
       throw e;
     }
   };

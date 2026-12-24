@@ -954,3 +954,17 @@ test('已验证多页目录默认一次拉取 5 页（覆盖 500 章）并记录
     clearVerifiedWebViewOrigins();
   }
 });
+
+test('书海阁网页验证拦截第三方广告跳转（如 2.s9191hu.cc）并识别站内滑块验证弹窗', async () => {
+  const {isAllowedSiteNavigationUrl, isCloudflareChallengeHtml} = await import('../src/web-extract.mjs');
+  const base = 'https://book.washai.net/user/login.html';
+  assert.equal(isAllowedSiteNavigationUrl('https://book.washai.net/book/123.html', base, {isTopFrame: true}), true);
+  assert.equal(isAllowedSiteNavigationUrl('https://challenges.cloudflare.com/cdn-cgi/challenge-platform', base, {isTopFrame: true}), true);
+  assert.equal(isAllowedSiteNavigationUrl('https://2.s9191hu.cc/ad/jump', base, {isTopFrame: true}), false);
+  assert.equal(isAllowedSiteNavigationUrl('weixin://dl/business/', base, {isTopFrame: true}), false);
+  assert.equal(isAllowedSiteNavigationUrl('https://2.s9191hu.cc/pixel.js', base, {isTopFrame: false}), true);
+
+  assert.equal(isCloudflareChallengeHtml('<div class="front-guard-overlay"><h3 id="frontGuardTitle">需要安全验证</h3></div>'), true);
+  assert.equal(isCloudflareChallengeHtml('<div>浏览器验证未完成，请刷新后重试</div>'), true);
+  assert.equal(isCloudflareChallengeHtml('<div id="showReading"><p>正常小说正文内容</p></div>'), false);
+});

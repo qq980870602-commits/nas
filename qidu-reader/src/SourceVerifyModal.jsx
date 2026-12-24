@@ -2,35 +2,46 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, KeyboardAvoidingView, Linking, Modal, Platform, StyleSheet, Text, TouchableOpacity, View} from 'react-native';
 import {WebView} from 'react-native-webview';
 import SafeScreen from './SafeScreen.jsx';
-import {markOriginWebViewVerified} from './web-extract.mjs';
-
-function isAllowedWebViewRequest(req) {
-  const url = String(req?.url || '').trim();
-  if (!url) return false;
-  // Allow standard web navigation and internal iframe schemes (about:blank, about:srcdoc, blob:, data:)
-  // while blocking external app-launching schemes (e.g. alipays://, weixin://).
-  return /^(?:https?:|about:|blob:|data:)/i.test(url);
-}
+import {isAllowedSiteNavigationUrl, markOriginWebViewVerified, siteRootForUrl} from './web-extract.mjs';
 
 // Passive, read-only status detector: NEVER clicks, solves, or modifies any CAPTCHA/verification widget.
-// Only observes page title and login link presence so the user clearly knows whether login/verification succeeded.
+// Only observes page title, visible challenge modals, and real login cookie/avatar state.
 const PASSIVE_STATUS_SCRIPT = `
 (function(){
   if (window.__zyPassiveObserver) return;
   window.__zyPassiveObserver = true;
+  function isVisible(el){
+    if (!el) return false;
+    try {
+      var st = window.getComputedStyle(el);
+      return st && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+    } catch(e){ return false; }
+  }
   function report(){
     try {
       var title = String(document.title || '').trim();
       var htmlHead = String(document.documentElement ? document.documentElement.innerHTML : '').slice(0, 6000);
-      var isChallenge = /challenges\\.cloudflare\\.com|cf_chl_opt|cf-challenge|cf-turnstile|Just a moment|安全验证|请稍候/i.test(title + ' ' + htmlHead);
-      var hasLoginBtn = !!document.querySelector('a[href*="/user/login"], a[href*="login.html"]');
-      var hasUserBadge = !!document.querySelector('a[href*="/user/userinfo"], a[href*="/user/bookshelf"], .user-avatar, .user-name, [data-logged-in="1"]');
-      var loggedIn = /washai\\.net$/i.test(location.hostname) ? (hasUserBadge && !hasLoginBtn) : hasUserBadge;
+      var guardEl = document.querySelector('.front-guard-overlay, .front-guard-panel, #frontGuardTitle, [data-front-guard-canvas]');
+      var hasGuard = isVisible(guardEl);
+      var isChallenge = hasGuard || /challenges\\.cloudflare\\.com|cf_chl_opt|cf-challenge|cf-turnstile|Just a moment|安全验证|请稍候/i.test(title + ' ' + htmlHead);
+      var isWashaiHost = /(?:^|\\.)washai\\.net$/i.test(location.hostname || '');
+      var loggedIn = false;
+      if (isWashaiHost) {
+        var hasAuthCookie = /(?:^|;\\s*)Authorization=[^;\\s]+/i.test(String(document.cookie || ''));
+        var avatarBtn = document.querySelector('[data-front-account-trigger="1"], .user_avatar_link');
+        var loginLink = document.querySelector('a[href*="/user/login"]');
+        loggedIn = hasAuthCookie || (isVisible(avatarBtn) && !isVisible(loginLink));
+      } else {
+        var badge = document.querySelector('a[href*="/user/userinfo"], a[href*="/user/bookshelf"], .user-avatar, .user-name, [data-logged-in="1"]');
+        var loginA = document.querySelector('a[href*="/user/login"], a[href*="login.html"]');
+        loggedIn = isVisible(badge) && !isVisible(loginA);
+      }
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'status',
         title: title,
         url: location.href || '',
         isChallenge: isChallenge,
+        hasGuard: hasGuard,
         loggedIn: loggedIn
       }));
     } catch(e){}
@@ -51,6 +62,7 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
   const [loading, setLoading] = useState(true);
   const [pageStatus, setPageStatus] = useState({state: 'loading', text: '正在打开网页…'});
   const [httpError, setHttpError] = useState('');
+  const [blockedAdNote, setBlockedAdNote] = useState('');
 
   useEffect(() => {
     if (visible && url) {
@@ -58,43 +70,60 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
       setCanGoBack(false);
       setLoading(true);
       setHttpError('');
+      setBlockedAdNote('');
       setPageStatus({state: 'loading', text: '正在打开网页…'});
     }
   }, [visible, url]);
 
   if (!visible || !url) return null;
 
-  let hostLabel = url;
-  let originUrl = '';
+  const baseRoot = siteRootForUrl(url);
+  let baseOrigin = '';
   let isWashai = false;
+  try {
+    const baseParsed = new URL(url);
+    baseOrigin = baseParsed.origin;
+    isWashai = /(?:^|\.)washai\.net$/i.test(baseParsed.hostname);
+  } catch {}
+
+  let hostLabel = url;
   try {
     const parsed = new URL(currentUrl || url);
     hostLabel = parsed.hostname;
-    originUrl = parsed.origin;
-    isWashai = /(?:^|\.)washai\.net$/i.test(parsed.hostname);
   } catch {}
+
+  const isOffSite = !!(baseRoot && currentUrl && siteRootForUrl(currentUrl) && siteRootForUrl(currentUrl) !== baseRoot);
 
   const markVerified = () => {
     markOriginWebViewVerified(url);
-    if (currentUrl && currentUrl !== url) markOriginWebViewVerified(currentUrl);
+    if (currentUrl && currentUrl !== url && siteRootForUrl(currentUrl) === baseRoot) {
+      markOriginWebViewVerified(currentUrl);
+    }
   };
 
   const handleConfirm = () => {
     markVerified();
-    onVerified?.(currentUrl || url);
+    onVerified?.(isOffSite ? url : (currentUrl || url));
   };
 
   const handleCollect = () => {
     markVerified();
-    onAddCurrentUrl?.(currentUrl || url);
+    onAddCurrentUrl?.(isOffSite ? url : (currentUrl || url));
+  };
+
+  const jumpToUrl = target => {
+    if (!target || Platform.OS === 'web') return;
+    setHttpError('');
+    setBlockedAdNote('');
+    setLoading(true);
+    setCurrentUrl(target);
+    webRef.current?.injectJavaScript(`window.location.href=${JSON.stringify(target)};true;`);
   };
 
   const openLoginPage = () => {
-    if (!originUrl || Platform.OS === 'web') return;
-    const loginUrl = isWashai ? `${originUrl}/user/login.html` : `${originUrl}/login`;
-    setHttpError('');
-    setCurrentUrl(loginUrl);
-    webRef.current?.injectJavaScript(`window.location.href=${JSON.stringify(loginUrl)};true;`);
+    if (!baseOrigin || Platform.OS === 'web') return;
+    const loginUrl = isWashai ? `${baseOrigin}/user/login.html` : `${baseOrigin}/login`;
+    jumpToUrl(loginUrl);
   };
 
   return (
@@ -130,15 +159,21 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
             <TouchableOpacity
               onPress={() => {
                 setHttpError('');
-                if (Platform.OS === 'web') Linking.openURL(currentUrl || url);
-                else webRef.current?.reload();
+                setBlockedAdNote('');
+                if (Platform.OS === 'web') {
+                  Linking.openURL(url);
+                } else if (isOffSite || httpError) {
+                  jumpToUrl(url);
+                } else {
+                  webRef.current?.reload();
+                }
               }}
               style={s.headerBtn}
             >
-              <Text style={s.headerBtnText}>{Platform.OS === 'web' ? '打开' : '刷新'}</Text>
+              <Text style={s.headerBtnText}>{Platform.OS === 'web' ? '打开' : (isOffSite ? '回原站' : '刷新')}</Text>
             </TouchableOpacity>
             <TouchableOpacity
-              onPress={() => Linking.openURL(currentUrl || url)}
+              onPress={() => Linking.openURL(isOffSite ? url : (currentUrl || url))}
               style={s.headerBtn}
               accessibilityLabel="用手机浏览器打开"
             >
@@ -150,14 +185,16 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
             s.statusBar,
             httpError
               ? s.statusErr
-              : pageStatus.state === 'challenge'
+              : blockedAdNote
                 ? s.statusWarn
-                : pageStatus.state === 'logged' || pageStatus.state === 'ok'
-                  ? s.statusOk
-                  : s.statusNeutral
+                : pageStatus.state === 'challenge'
+                  ? s.statusWarn
+                  : pageStatus.state === 'logged' || pageStatus.state === 'ok'
+                    ? s.statusOk
+                    : s.statusNeutral
           ]}>
             <Text style={s.statusText} numberOfLines={2}>
-              {httpError || pageStatus.text}
+              {httpError || blockedAdNote || pageStatus.text}
             </Text>
           </View>
 
@@ -174,9 +211,19 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
                 ref={webRef}
                 source={{uri: url}}
                 originWhitelist={['*']}
-                onShouldStartLoadWithRequest={isAllowedWebViewRequest}
+                onShouldStartLoadWithRequest={req => {
+                  const isTop = req?.isTopFrame !== false;
+                  const allowed = isAllowedSiteNavigationUrl(req?.url, url, {isTopFrame: isTop});
+                  if (!allowed && isTop && /^https?:\/\//i.test(String(req?.url || ''))) {
+                    let blockedHost = '';
+                    try { blockedHost = new URL(req.url).hostname; } catch {}
+                    setBlockedAdNote(`🛡️ 已拦截第三方广告跳转（${blockedHost || '外链'}），已保留在原站点`);
+                  }
+                  return allowed;
+                }}
                 javaScriptEnabled
-                javaScriptCanOpenWindowsAutomatically
+                javaScriptCanOpenWindowsAutomatically={false}
+                setSupportMultipleWindows={false}
                 domStorageEnabled
                 cacheEnabled
                 useSharedProcessPool
@@ -203,12 +250,20 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
                   try {
                     const msg = JSON.parse(event.nativeEvent.data);
                     if (msg?.type === 'status') {
+                      if (msg.url && baseRoot && siteRootForUrl(msg.url) && siteRootForUrl(msg.url) !== baseRoot && !msg.isChallenge) {
+                        return;
+                      }
                       if (msg.isChallenge) {
-                        setPageStatus({state: 'challenge', text: '🛡️ 请在下方直接点击或滑动完成人机验证（已关闭侧滑返回防误触）'});
+                        setPageStatus({
+                          state: 'challenge',
+                          text: msg.hasGuard
+                            ? '🛡️ 检测到站点滑块安全验证：请在下方直接拖动滑块完成验证（已防侧滑误触）'
+                            : '🛡️ 请在下方直接点击或滑动完成人机验证（已关闭侧滑返回防误触）'
+                        });
                       } else if (msg.loggedIn) {
                         setPageStatus({state: 'logged', text: '✅ 检测到已登录站点，点击下方「完成并返回」即可生效'});
                       } else if (msg.title) {
-                        setPageStatus({state: 'ok', text: `✅ 已打开「${msg.title.slice(0, 22)}」· 如需登录请点页面内登录，完成后点底部返回`});
+                        setPageStatus({state: 'ok', text: `✅ 已打开「${msg.title.slice(0, 22)}」· 如需登录请点右上角「去登录」，完成后点底部返回`});
                       }
                     }
                   } catch {}
@@ -223,15 +278,18 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
                 }}
                 onHttpError={event => {
                   const code = event?.nativeEvent?.statusCode;
+                  setLoading(false);
                   if (code === 400) {
-                    setHttpError('⚠️ 站点返回 HTTP 400：若开启了代理，请确认已在小火箭/代理中将本域名设为直连（DIRECT）后点右上角「刷新」');
+                    setHttpError('⚠️ 站点返回 HTTP 400：若开了代理，请把小火箭切到「配置模式」并确保本域名走直连（DIRECT）后点「刷新」');
                   } else if (code >= 400 && code !== 403 && code !== 503) {
                     setHttpError(`⚠️ 网页返回 HTTP ${code}，可点右上角「刷新」重试`);
                   }
                 }}
                 onError={event => {
                   const desc = event?.nativeEvent?.description || '网络连接失败';
-                  setHttpError(`⚠️ 加载失败：${desc}（请检查网络或代理直连设置）`);
+                  setLoading(false);
+                  setPageStatus({state: 'error', text: `⚠️ 加载失败：${desc}`});
+                  setHttpError(`⚠️ 加载失败：${desc}（请点右上角「回原站/刷新」或检查代理设置）`);
                 }}
               />
               {loading && (

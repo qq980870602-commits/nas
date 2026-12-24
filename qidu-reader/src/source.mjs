@@ -1257,15 +1257,24 @@ export async function chapterText(source, chapter) {
     content = applyContentReplaceRegex(content, r.replaceRegex, chapter.title).trim();
   }
   if (!content) {
+    if (lastCtx && 'html' in lastCtx && isCloudflareChallengeHtml(lastCtx.html)) {
+      throw createCloudflareChallengeError(lastCtx.finalUrl || pageUrl, 403);
+    }
     if (isShuhaiGe(source) && lastCtx && 'html' in lastCtx) {
       const vipNode = selectAll('#vipPanel', lastCtx.html)[0];
       const vipCls = String(vipNode?.attribs?.class || '');
       if (vipNode && !/\bis-initially-hidden\b/.test(vipCls)) {
-        throw new Error('本章为书海阁需登录/VIP章节，请点「打开网页验证」登录书海阁账号或「一键换源」');
+        const vipErr = new Error('本章为书海阁需登录/VIP章节，请点「打开网页验证」登录书海阁账号或「一键换源」');
+        try { vipErr.challengeUrl = new URL('/user/login.html', lastCtx.finalUrl || pageUrl).toString(); } catch { vipErr.challengeUrl = lastCtx.finalUrl || pageUrl; }
+        throw vipErr;
       }
     }
     if (lastRuleError) throw lastRuleError;
-    throw new Error('正文为空，请检查登录状态、直连网络或书源规则');
+    const emptyErr = new Error('正文为空，请检查登录状态、直连网络或书源规则');
+    if (isShuhaiGe(source)) {
+      emptyErr.challengeUrl = lastCtx?.finalUrl || pageUrl;
+    }
+    throw emptyErr;
   }
   return content;
 }

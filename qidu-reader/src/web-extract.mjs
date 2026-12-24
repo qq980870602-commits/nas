@@ -25,12 +25,16 @@ export function isCloudflareChallengeHtml(html = '') {
   if (/<title[^>]*>\s*(?:Just a moment|Attention Required!?\s*\|\s*Cloudflare|请稍候)[\s\S]*?<\/title>/i.test(s)) {
     return true;
   }
+  // Recognize rendered in-page slider/guard challenge modals (e.g. book.washai.net front-guard-overlay)
+  if (/class=["'][^"']*front-guard-overlay|id=["']frontGuardTitle["']|data-front-guard-canvas|浏览器验证未完成|请完成安全验证后重试/i.test(s)) {
+    return true;
+  }
   return false;
 }
 
 export function createCloudflareChallengeError(url = '', status = 403) {
   const err = new Error(
-    `该站点触发了 Cloudflare 人机验证（HTTP ${status}），请点击「打开网页验证」在页面中手动完成验证后重试`
+    `该站点触发了 Cloudflare 人机验证或站内安全验证（HTTP ${status}），请点击「打开网页验证」在页面中手动完成验证后重试`
   );
   err.code = 'CLOUDFLARE_CHALLENGE';
   err.challengeUrl = String(url || '');
@@ -39,7 +43,29 @@ export function createCloudflareChallengeError(url = '', status = 403) {
 }
 
 export function isCloudflareChallengeError(err) {
-  return !!(err && (err.code === 'CLOUDFLARE_CHALLENGE' || /Cloudflare 人机验证/.test(String(err.message || ''))));
+  return !!(err && (err.code === 'CLOUDFLARE_CHALLENGE' || /Cloudflare 人机验证|人机\/安全验证/.test(String(err.message || ''))));
+}
+
+const TRUSTED_AUTH_ROOTS = new Set([
+  'cloudflare.com', 'cloudflareinsights.com', 'hcaptcha.com',
+  'recaptcha.net', 'google.com', 'gstatic.com', 'geetest.com',
+  'github.com', 'qq.com'
+]);
+
+// Prevent third-party popup/ad redirect domains (such as 2.s9191hu.cc) from hijacking the WebView main frame
+// while keeping same-site navigation and legitimate verification/login providers working smoothly.
+export function isAllowedSiteNavigationUrl(targetUrl = '', baseUrl = '', {isTopFrame = true} = {}) {
+  const raw = String(targetUrl || '').trim();
+  if (!raw) return false;
+  if (/^(?:about:|blob:|data:)/i.test(raw)) return true;
+  if (!/^https?:\/\//i.test(raw)) return false;
+  if (isTopFrame === false) return true;
+  const baseRoot = siteRootForUrl(baseUrl);
+  const targetRoot = siteRootForUrl(raw);
+  if (!baseRoot || !targetRoot) return true;
+  if (targetRoot === baseRoot) return true;
+  if (TRUSTED_AUTH_ROOTS.has(targetRoot)) return true;
+  return false;
 }
 
 const MULTI_PART_TLDS = new Set([
