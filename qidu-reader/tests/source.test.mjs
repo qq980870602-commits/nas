@@ -881,3 +881,76 @@ test('已验证站点根域持久化恢复，且书海阁 VIP 未登录章返回
     clearVerifiedWebViewOrigins();
   }
 });
+
+test('分页目录增量合并与部分刷新绝不截断已有章节（避免 400+ 章回退为 200 章）', async () => {
+  const {mergeRefreshedChapters} = await import('../src/chapter-refresh.mjs');
+  const existing = Array.from({length: 200}, (_, i) => ({
+    title: `第${i + 1}章`,
+    url: `https://book.washai.net/c/${i + 1}`,
+    ...(i === 97 ? {content: '已缓存的第98章正文'} : {})
+  }));
+  const page3And4 = Array.from({length: 200}, (_, i) => ({
+    title: `第${i + 201}章`,
+    url: `https://book.washai.net/c/${i + 201}`
+  }));
+
+  // 1) Continuation page append keeps chapters 1-200 and appends 201-400 while preserving reading index & cache
+  const appended = mergeRefreshedChapters(existing, page3And4, 97, {append: true});
+  assert.equal(appended.chapters.length, 400);
+  assert.equal(appended.added, 200);
+  assert.equal(appended.index, 97);
+  assert.equal(appended.chapters[0].title, '第1章');
+  assert.equal(appended.chapters[97].content, '已缓存的第98章正文');
+  assert.equal(appended.chapters[399].title, '第400章');
+
+  // 2) Partial refresh returning only pages 1-2 (200 chapters) never truncates a 400-chapter book back to 200
+  const partialMerged = mergeRefreshedChapters(appended.chapters, existing, 350, {partial: true});
+  assert.equal(partialMerged.chapters.length, 400);
+  assert.equal(partialMerged.index, 350);
+  assert.equal(partialMerged.chapters[399].title, '第400章');
+
+  // 3) Tail-page check updates existing tail and appends brand new chapters (401-405)
+  const tailWithNew = [
+    {title: '第400章', url: 'https://book.washai.net/c/400'},
+    {title: '第401章', url: 'https://book.washai.net/c/401'},
+    {title: '第402章', url: 'https://book.washai.net/c/402'}
+  ];
+  const tailMerged = mergeRefreshedChapters(appended.chapters, tailWithNew, 97, {append: true});
+  assert.equal(tailMerged.chapters.length, 402);
+  assert.equal(tailMerged.added, 2);
+  assert.equal(tailMerged.index, 97);
+});
+
+test('已验证多页目录默认一次拉取 5 页（覆盖 500 章）并记录末页地址 lastTocPageUrl', async () => {
+  const {clearVerifiedWebViewOrigins, configureDynamicHtmlRenderer, hydrateVerifiedWebViewOrigins} = await import('../src/web-extract.mjs');
+  try {
+    clearVerifiedWebViewOrigins();
+    hydrateVerifiedWebViewOrigins(['washai.net']);
+    configureDynamicHtmlRenderer(async url => {
+      const m = url.match(/\/list_(\d+)\.html/);
+      const page = m ? Number(m[1]) : 1;
+      const next = page < 5 ? `<a class="next" href="/list_${page + 1}.html">下一页</a>` : '';
+      return {
+        finalUrl: url,
+        html: `<ul id="list"><li><a href="/c/${page}a">第${page}页A</a></li><li><a href="/c/${page}b">第${page}页B</a></li></ul>${next}`
+      };
+    });
+    const src = {
+      bookSourceName: '书海阁',
+      bookSourceUrl: 'https://book.washai.net',
+      ruleToc: {
+        chapterList: '@css:#list li a',
+        chapterName: 'text',
+        chapterUrl: '@href',
+        nextTocUrl: '@css:a.next@href'
+      }
+    };
+    const chaps = await catalog(src, {title: '神宠供应商', url: 'https://book.washai.net/list_1.html'});
+    assert.equal(chaps.length, 10);
+    assert.equal(chaps.nextTocUrl, undefined);
+    assert.equal(chaps.lastTocPageUrl, 'https://book.washai.net/list_5.html');
+  } finally {
+    configureDynamicHtmlRenderer(null);
+    clearVerifiedWebViewOrigins();
+  }
+});

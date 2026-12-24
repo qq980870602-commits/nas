@@ -4,7 +4,7 @@ import SafeScreen from './SafeScreen.jsx';
 
 const ROW_HEIGHT = 76;
 
-export default function ChapterDrawer({book, onClose, onSelect, onRefreshCatalog, onPrefetchAhead, refreshing = false, refreshNote = '', busy}) {
+export default function ChapterDrawer({book, onClose, onSelect, onRefreshCatalog, onLoadMoreCatalog, onPrefetchAhead, refreshing = false, refreshNote = '', busy}) {
   const [reverse, setReverse] = useState(false);
   const [query, setQuery] = useState('');
   const [locateTick, setLocateTick] = useState(0);
@@ -13,6 +13,7 @@ export default function ChapterDrawer({book, onClose, onSelect, onRefreshCatalog
   const chapters = Array.isArray(book?.chapters) ? book.chapters : [];
   const safeBookIndex = chapters.length ? Math.max(0, Math.min(chapters.length - 1, book.index || 0)) : -1;
   const isOnline = !!book?.source;
+  const hasMoreToc = isOnline && !!book?.tocNextUrl;
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -86,14 +87,35 @@ export default function ChapterDrawer({book, onClose, onSelect, onRefreshCatalog
             )}
 
             <View style={s.subRow}>
-              <Pressable onPress={() => setReverse(v => !v)} style={s.subBtn}>
+              <Pressable
+                onPress={() => {
+                  const nextRev = !reverse;
+                  setReverse(nextRev);
+                  if (nextRev && hasMoreToc && !refreshing) {
+                    (onLoadMoreCatalog || onRefreshCatalog)?.();
+                  }
+                }}
+                style={s.subBtn}
+              >
                 <Text style={s.subBtnText}>{reverse ? '倒序 ↓' : '正序 ↑'}</Text>
               </Pressable>
               <Pressable onPress={locate} style={s.subBtn}>
                 <Text style={s.subBtnText}>当前章节</Text>
               </Pressable>
-              <Text style={s.countText}>共 {chapters.length} 章</Text>
+              <Text style={s.countText}>共 {chapters.length}{hasMoreToc ? '+' : ''} 章</Text>
             </View>
+
+            {hasMoreToc && (
+              <Pressable
+                disabled={busy || refreshing}
+                onPress={() => (onLoadMoreCatalog || onRefreshCatalog)?.()}
+                style={({pressed}) => [s.moreBar, pressed && {opacity: 0.75}]}
+              >
+                <Text style={s.moreBarText}>
+                  {refreshing ? '正在补全后续目录…' : '还有后续章节未加载，点击加载全部最新目录 ›'}
+                </Text>
+              </Pressable>
+            )}
 
             <TextInput
               accessibilityLabel="搜索章节"
@@ -167,6 +189,8 @@ const s = StyleSheet.create({
   closeIcon: {fontSize: 19, color: '#3E524A', fontWeight: '600'},
   noteBar: {marginHorizontal: 16, marginBottom: 6, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 12, backgroundColor: '#E6F4EC'},
   noteText: {fontSize: 12, color: '#23694F', textAlign: 'center', fontWeight: '500'},
+  moreBar: {marginHorizontal: 16, marginBottom: 8, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 12, backgroundColor: '#EDF6F0', borderWidth: 1, borderColor: '#CBE5D4'},
+  moreBarText: {fontSize: 13, color: '#1F6B4E', textAlign: 'center', fontWeight: '600'},
   subRow: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, gap: 6, marginBottom: 4},
   subBtn: {paddingHorizontal: 10, paddingVertical: 7},
   subBtnText: {color: '#2F6F5E', fontSize: 14, fontWeight: '500'},

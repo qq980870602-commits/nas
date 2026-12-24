@@ -1002,16 +1002,18 @@ export async function catalog(source, book, {maxPages: maxPagesOverride} = {}) {
   const seenChapters = new Set();
   const seenPages = new Set();
   let pageUrl = url;
-  // Cap initial paginated TOC crawl so huge books (e.g. 7,000+ chapters across 70 pages on book.washai.net)
-  // open in 1-2 seconds instead of hanging 60-250s and tripping HTTP 429 rate limits!
+  // Cap each paginated TOC batch so huge books (e.g. 7,000+ chapters across 70 pages on book.washai.net)
+  // open quickly without tripping HTTP 429, while normal 400-500 chapter books load completely in one pass
+  // and longer books automatically continue via nextTocUrl in the background.
   const verifiedOrigin = isOriginWebViewVerified(url);
   const maxPages = Number.isInteger(maxPagesOverride) && maxPagesOverride > 0
     ? maxPagesOverride
-    : (verifiedOrigin ? 2 : 5);
+    : (verifiedOrigin ? 5 : 10);
   const startedAt = Date.now();
-  const timeBudgetMs = verifiedOrigin ? 7000 : 4500;
+  const timeBudgetMs = verifiedOrigin ? 12000 : 8500;
   let firstCtx = null;
   let firstPageUrl = url;
+  let lastFetchedPageUrl = '';
   let pendingNextTocUrl = '';
 
   while (pageUrl) {
@@ -1044,6 +1046,7 @@ export async function catalog(source, book, {maxPages: maxPagesOverride} = {}) {
     }
     const effectiveUrl = ctx.finalUrl || pageUrl;
     if (!firstCtx) { firstCtx = ctx; firstPageUrl = effectiveUrl; }
+    lastFetchedPageUrl = effectiveUrl;
     extractChaptersFromCtx(ctx, r, effectiveUrl, source, seenChapters, chapters);
 
     if (!r.nextTocUrl) break;
@@ -1109,6 +1112,9 @@ export async function catalog(source, book, {maxPages: maxPagesOverride} = {}) {
   if (!chapters.length) throw new Error('目录为空，请检查规则或登录限制');
   if (pendingNextTocUrl) {
     try { Object.defineProperty(chapters, 'nextTocUrl', {value: pendingNextTocUrl, enumerable: false}); } catch {}
+  }
+  if (lastFetchedPageUrl && (seenPages.size > 1 || !!pendingNextTocUrl)) {
+    try { Object.defineProperty(chapters, 'lastTocPageUrl', {value: lastFetchedPageUrl, enumerable: false}); } catch {}
   }
   return chapters;
 }

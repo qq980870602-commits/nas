@@ -178,6 +178,7 @@ function ReaderApp() {
   const [verifyTarget,setVerifyTarget]=useState(null);
   const [endPrompt,setEndPrompt]=useState(null);
   const autoHealMap=useRef(new Map());
+  const catalogDrainSetRef=useRef(new Set());
   const endCheckBusyRef=useRef(false);
   const lastEndCheckRef=useRef({bookId:null,at:0});
   const autoAdvanceSpeechRef=useRef(false);
@@ -215,38 +216,103 @@ function ReaderApp() {
     Alert.alert('换源成功', `已切换至「${resolvedSource.bookSourceName}」（共 ${switchedBook.chapters.length} 章）。\n${matchDesc}`);
   };
 
-  const refreshBookCatalog = async (targetBookId, {silent = false, maxPages} = {}) => {
-    const target = dataRef.current.books.find(item => item.id === targetBookId);
-    if (!target?.source) return {added: 0, book: target};
-    const activeSource = resolveBookSource(target);
+  const refreshBookCatalog = async (targetBookId, {silent = false, maxPages, drainAll = false} = {}) => {
+    const initialTarget = dataRef.current.books.find(item => item.id === targetBookId);
+    if (!initialTarget?.source) return {added: 0, book: initialTarget};
+    const activeSource = resolveBookSource(initialTarget);
     if (!silent) { setCatalogRefreshing(true); setCatalogNote('正在检查最新章节…'); }
+    let totalAdded = 0;
+    let latestBook = initialTarget;
     try {
-      const fetchTarget = target.tocNextUrl
-        ? {...target, url: target.originUrl || target.url, tocUrl: target.tocNextUrl}
-        : {...target, url: target.originUrl || target.url};
-      const freshChapters = await catalog(activeSource, fetchTarget, maxPages ? {maxPages} : {});
-      const currentBook = dataRef.current.books.find(item => item.id === targetBookId) || target;
-      const merged = mergeRefreshedChapters(currentBook.chapters, freshChapters, currentBook.index);
-      const latestTitle = merged.chapters[merged.chapters.length - 1]?.title || currentBook.latestChapter;
-      const nextBook = {
-        ...currentBook,
-        source: activeSource,
-        chapters: merged.chapters,
-        index: merged.index,
-        latestChapter: latestTitle,
-        tocNextUrl: freshChapters.nextTocUrl || '',
-        newChaptersCount: merged.added > 0 ? (currentBook.newChaptersCount || 0) + merged.added : (currentBook.newChaptersCount || 0),
-        catalogUpdatedAt: Date.now()
-      };
-      setData(d => ({
-        ...d,
-        books: d.books.map(b => b.id === targetBookId ? nextBook : b)
-      }));
-      if (!silent) {
-        setCatalogNote(merged.added > 0 ? `✓ 已刷新：新增 ${merged.added} 章（共 ${merged.chapters.length} 章）` : `已是最新目录（共 ${merged.chapters.length} 章）`);
+      const maxRounds = drainAll ? 40 : 1;
+      for (let round = 0; round < maxRounds; round++) {
+        const target = dataRef.current.books.find(item => item.id === targetBookId) || latestBook;
+        if (!target?.source) break;
+        if (round > 0) {
+          if (!target.tocNextUrl) break;
+          await new Promise(resolve => setTimeout(resolve, 350));
+          if (!silent) setCatalogNote(`正在加载后续目录（当前 ${target.chapters?.length || 0} 章）…`);
+        }
+
+        const useNextUrl = !!target.tocNextUrl;
+        const useTailUrl = !useNextUrl && !!target.tocLastPageUrl && (target.chapters?.length || 0) > 0;
+        let appendMode = useNextUrl || useTailUrl;
+        let freshChapters;
+        const fetchOpts = maxPages ? {maxPages} : {};
+
+        if (useNextUrl) {
+          const fetchTarget = {...target, url: target.originUrl || target.url, tocUrl: target.tocNextUrl};
+          freshChapters = await catalog(activeSource, fetchTarget, fetchOpts);
+        } else if (useTailUrl) {
+          try {
+            const fetchTarget = {...target, url: target.originUrl || target.url, tocUrl: target.tocLastPageUrl};
+            freshChapters = await catalog(activeSource, fetchTarget, fetchOpts);
+          } catch (tailErr) {
+            if (isCloudflareChallengeError(tailErr)) throw tailErr;
+            appendMode = false;
+            const fallbackTarget = {...target, url: target.originUrl || target.url};
+            freshChapters = await catalog(activeSource, fallbackTarget, fetchOpts);
+          }
+        } else {
+          const fetchTarget = {...target, url: target.originUrl || target.url};
+          freshChapters = await catalog(activeSource, fetchTarget, fetchOpts);
+        }
+
+        const currentBook = dataRef.current.books.find(item => item.id === targetBookId) || target;
+        const hasMorePages = !!freshChapters.nextTocUrl;
+        const merged = mergeRefreshedChapters(
+          currentBook.chapters,
+          freshChapters,
+          currentBook.index,
+          {append: appendMode, partial: hasMorePages}
+        );
+        totalAdded += merged.added;
+
+        // Only update latestChapter to the last loaded chapter once we've reached the real end of the TOC
+        // (or if no latestChapter existed yet), so partial pages never overwrite "第4xx章" with "第200章".
+        const tailTitle = merged.chapters[merged.chapters.length - 1]?.title || '';
+        const latestTitle = hasMorePages
+          ? (currentBook.latestChapter || tailTitle)
+          : (tailTitle || currentBook.latestChapter);
+        const resolvedLastPage = freshChapters.lastTocPageUrl
+          || (useNextUrl ? target.tocNextUrl : '')
+          || (useTailUrl ? target.tocLastPageUrl : '')
+          || currentBook.tocLastPageUrl
+          || '';
+
+        const nextBook = {
+          ...currentBook,
+          source: activeSource,
+          chapters: merged.chapters,
+          index: merged.index,
+          latestChapter: latestTitle,
+          tocNextUrl: freshChapters.nextTocUrl || '',
+          ...(resolvedLastPage ? {tocLastPageUrl: resolvedLastPage} : {}),
+          newChaptersCount: merged.added > 0 ? (currentBook.newChaptersCount || 0) + merged.added : (currentBook.newChaptersCount || 0),
+          catalogUpdatedAt: Date.now()
+        };
+        latestBook = nextBook;
+        setData(d => ({
+          ...d,
+          books: d.books.map(b => b.id === targetBookId ? nextBook : b)
+        }));
+        if (!hasMorePages) break;
       }
-      return {added: merged.added, book: nextBook};
+
+      if (!silent) {
+        const stillMore = !!latestBook?.tocNextUrl;
+        setCatalogNote(
+          totalAdded > 0
+            ? `✓ 已刷新：新增 ${totalAdded} 章（共 ${latestBook.chapters.length}${stillMore ? '+' : ''} 章）`
+            : `已是最新目录（共 ${latestBook.chapters.length}${stillMore ? '+' : ''} 章）`
+        );
+      }
+      return {added: totalAdded, book: latestBook};
     } catch (e) {
+      if (totalAdded > 0 && drainAll) {
+        if (!silent) setCatalogNote(`已追加 ${totalAdded} 章（共 ${latestBook.chapters.length} 章，剩余部分可稍后再点刷新）`);
+        return {added: totalAdded, book: latestBook};
+      }
       if (!silent) setCatalogNote('刷新失败：' + (e.message || String(e)));
       throw e;
     } finally {
@@ -271,7 +337,7 @@ function ReaderApp() {
         const item = onlineBooks[idx];
         const isDhl = isDahuilang(resolveBookSource(item) || item.source);
         try {
-          const res = await refreshBookCatalog(item.id, {silent: true, maxPages: isDhl ? undefined : 2});
+          const res = await refreshBookCatalog(item.id, {silent: true, maxPages: isDhl ? undefined : 5});
           if (res.added > 0) { updatedBooks++; totalAdded += res.added; }
         } catch (err) {
           failed++;
@@ -510,6 +576,21 @@ function ReaderApp() {
   useEffect(() => {
     restore.current = true;lastParagraph.current=0;
   }, [bookId, book?.index]);
+  useEffect(() => {
+    if (!ready || !book?.id || !book?.source || !book?.tocNextUrl) return;
+    if (catalogDrainSetRef.current.has(book.id)) return;
+    const targetId = book.id;
+    catalogDrainSetRef.current.add(targetId);
+    const timer = setTimeout(() => {
+      refreshBookCatalog(targetId, {silent: true, drainAll: true}).catch(() => {}).finally(() => {
+        catalogDrainSetRef.current.delete(targetId);
+      });
+    }, 500);
+    return () => {
+      clearTimeout(timer);
+      catalogDrainSetRef.current.delete(targetId);
+    };
+  }, [ready, book?.id, book?.tocNextUrl]);
   useEffect(() => {
     if (autoAdvanceSpeechRef.current) {
       autoAdvanceSpeechRef.current = false;
@@ -866,7 +947,7 @@ function ReaderApp() {
     if (!directReturn) {
       setEndPrompt({bookId: current.id, status: 'checking', message: '正在检查最新章节…'});
     }
-    refreshBookCatalog(current.id, {silent: true}).then(res => {
+    refreshBookCatalog(current.id, {silent: true, drainAll: true}).then(res => {
       lastEndCheckRef.current = {bookId: current.id, at: Date.now()};
       if (res.added > 0) {
         setEndPrompt(null);
@@ -930,9 +1011,12 @@ function ReaderApp() {
       ...(info.dahuilang || item.dahuilang ? {dahuilang: info.dahuilang || item.dahuilang} : {}),
       ...(info.tocUrl || item.tocUrl ? {tocUrl: info.tocUrl || item.tocUrl} : {}),
       ...(chapters.nextTocUrl || knownChapters?.nextTocUrl ? {tocNextUrl: chapters.nextTocUrl || knownChapters?.nextTocUrl} : {}),
+      ...(chapters.lastTocPageUrl || knownChapters?.lastTocPageUrl ? {tocLastPageUrl: chapters.lastTocPageUrl || knownChapters?.lastTocPageUrl} : {}),
       source: resolved,
       originUrl: item.url,
-      latestChapter: chapters[chapters.length - 1]?.title || info.latestChapter || '',
+      latestChapter: ((chapters.nextTocUrl || knownChapters?.nextTocUrl) && info.latestChapter)
+        ? info.latestChapter
+        : (chapters[chapters.length - 1]?.title || info.latestChapter || ''),
       chapters,
       index: Math.max(0, Math.min(chapters.length - 1, startIndex ?? 0)),
       progress: 0,
@@ -952,7 +1036,16 @@ function ReaderApp() {
       setChapterLoadError('');
       setBookId(b.id);
     } else {
-      Alert.alert('已加入书架', `《${b.title}》（共 ${chapters.length} 章）已加入书架`);
+      Alert.alert('已加入书架', `《${b.title}》（共 ${chapters.length}${b.tocNextUrl ? '+' : ''} 章）已加入书架`);
+    }
+    if (b.tocNextUrl) {
+      setTimeout(() => {
+        if (catalogDrainSetRef.current.has(b.id)) return;
+        catalogDrainSetRef.current.add(b.id);
+        refreshBookCatalog(b.id, {silent: true, drainAll: true}).catch(() => {}).finally(() => {
+          catalogDrainSetRef.current.delete(b.id);
+        });
+      }, 600);
     }
   };
 
@@ -1193,7 +1286,7 @@ function ReaderApp() {
           disabled={catalogRefreshing}
           onPress={() => {
             if (book.source) {
-              refreshBookCatalog(book.id).then(res => {
+              refreshBookCatalog(book.id, {drainAll: true}).then(res => {
                 Alert.alert('目录刷新完成', res.added > 0 ? `发现 ${res.added} 章更新（共 ${res.book.chapters.length} 章）` : `当前已是最新目录（共 ${res.book.chapters.length} 章）`);
               }).catch(e => Alert.alert('刷新失败', e.message || String(e)));
             } else {
@@ -1240,7 +1333,7 @@ function ReaderApp() {
             )}
             {!!book.source && (
               <Button onPress={() => run(async () => {
-                await refreshBookCatalog(book.id);
+                await refreshBookCatalog(book.id, {drainAll: true});
                 await loadChapter(dataRef.current.books.find(x => x.id === book.id) || book, book.index);
               })}>↻ 刷新目录后重试</Button>
             )}
@@ -1339,7 +1432,8 @@ function ReaderApp() {
       busy={busy}
       refreshing={catalogRefreshing}
       refreshNote={catalogNote}
-      onRefreshCatalog={() => refreshBookCatalog(book.id).catch(() => {})}
+      onRefreshCatalog={() => refreshBookCatalog(book.id, {drainAll: true}).catch(() => {})}
+      onLoadMoreCatalog={() => refreshBookCatalog(book.id, {drainAll: true}).catch(() => {})}
       onPrefetchAhead={() => {
         setCatalogNote('正在后台缓存后续章节…');
         cacheRef.current.prefetch(book.id, book.index, Math.max(20, settings.prefetch || 20))
