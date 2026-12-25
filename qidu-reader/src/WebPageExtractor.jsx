@@ -99,6 +99,7 @@ function buildExtractorScript({isPost, selectorJson, targetUrlJson, postBodyJson
     function isChallenge(html, title){
       var s = String(html || '') + ' ' + String(title || '');
       if (/challenges\\.cloudflare\\.com|cf_chl_opt|cf-challenge|cf-turnstile|Checking your browser before accessing|Just a moment|Attention Required!?\\s*\\|\\s*Cloudflare/i.test(s)) return true;
+      if (/\/_guard\/probe/i.test(location.pathname || '')) return true;
       var guard = document.querySelector('.front-guard-overlay, .front-guard-panel, #frontGuardTitle, [data-front-guard-canvas]');
       if (isVisibleEl(guard)) return true;
       if (/浏览器验证未完成|请完成安全验证后重试/.test(document.body ? (document.body.innerText || '') : '')) return true;

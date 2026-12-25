@@ -57,6 +57,8 @@ true;
 // site login or verification directly in their own UI. No automated challenge-solving scripts are injected.
 export default function SourceVerifyModal({visible, url, title, onClose, onVerified, onAddCurrentUrl}) {
   const webRef = useRef(null);
+  const [webSourceUri, setWebSourceUri] = useState(url || '');
+  const [webKey, setWebKey] = useState(0);
   const [currentUrl, setCurrentUrl] = useState(url || '');
   const [canGoBack, setCanGoBack] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -66,6 +68,8 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
 
   useEffect(() => {
     if (visible && url) {
+      setWebSourceUri(url);
+      setWebKey(k => k + 1);
       setCurrentUrl(url);
       setCanGoBack(false);
       setLoading(true);
@@ -116,8 +120,12 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
     setHttpError('');
     setBlockedAdNote('');
     setLoading(true);
+    setPageStatus({state: 'loading', text: '正在打开网页…'});
     setCurrentUrl(target);
-    webRef.current?.injectJavaScript(`window.location.href=${JSON.stringify(target)};true;`);
+    // Remount WebView with the target URI so recovery works even from native error screens (e.g. -1005)
+    // where injectJavaScript cannot run; sharedCookiesEnabled + useSharedProcessPool preserves all cookies.
+    setWebSourceUri(target);
+    setWebKey(k => k + 1);
   };
 
   const openLoginPage = () => {
@@ -208,8 +216,9 @@ export default function SourceVerifyModal({visible, url, title, onClose, onVerif
           ) : (
             <View style={{flex: 1}}>
               <WebView
+                key={webKey}
                 ref={webRef}
-                source={{uri: url}}
+                source={{uri: webSourceUri || url}}
                 originWhitelist={['*']}
                 onShouldStartLoadWithRequest={req => {
                   const isTop = req?.isTopFrame !== false;

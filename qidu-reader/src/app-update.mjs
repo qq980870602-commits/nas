@@ -1,5 +1,5 @@
-export const APP_VERSION = '0.12.19';
-export const APP_VERSION_CODE = 44;
+export const APP_VERSION = '0.12.20';
+export const APP_VERSION_CODE = 45;
 export const RELEASE_REPO = 'qq980870602-commits/nas';
 export const DEFAULT_UPDATE_URL = `https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`;
 export const DEFAULT_ESIGN_SOURCE_URL = `https://github.com/${RELEASE_REPO}/releases/latest/download/esign-source.json`;
